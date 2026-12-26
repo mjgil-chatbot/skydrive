@@ -383,7 +383,7 @@ impl Daemon {
                 measured.insert("capture_height".into(), json!(frame.height));
                 // Full observe pipeline without IPC: capture + PNG/JPEG encode + base64.
                 let encode_start = Instant::now();
-                let encoded = encode_png(&frame.rgba, frame.width, frame.height);
+                let encoded = encode_png(frame.rgba_slice(), frame.width, frame.height);
                 if let Ok(bytes) = encoded {
                     let _b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     measured.insert(
@@ -394,6 +394,21 @@ impl Daemon {
                         "observe_ms".into(),
                         json!((start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
                     );
+                }
+                // Second (warm) pass: uses the streaming capture when the backend has it.
+                let warm_start = Instant::now();
+                if let Ok(warm) = self.backend.capture(&displays[0], &excludes) {
+                    measured.insert(
+                        "capture_warm_ms".into(),
+                        json!((warm_start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+                    );
+                    if let Ok(bytes) = encode_png(warm.rgba_slice(), warm.width, warm.height) {
+                        let _b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        measured.insert(
+                            "observe_warm_ms".into(),
+                            json!((warm_start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+                        );
+                    }
                 }
             }
         }
@@ -458,15 +473,8 @@ impl Daemon {
         let (source_frame, roi_origin) = match args.roi {
             Some(roi) => {
                 let r = validate_roi(&roi, frame.width, frame.height)?;
-                let rgba = crop_rgba(&frame.rgba, frame.width, frame.height, &r)?;
-                (
-                    Frame {
-                        width: r.width,
-                        height: r.height,
-                        rgba,
-                    },
-                    Some([r.x, r.y]),
-                )
+                let rgba = crop_rgba(frame.rgba_slice(), frame.width, frame.height, &r)?;
+                (Frame::from_vec(r.width, r.height, rgba), Some([r.x, r.y]))
             }
             None => (frame, None),
         };
@@ -474,7 +482,7 @@ impl Daemon {
         // Avoid copying the full frame when no downscale is requested.
         let downscaled: Option<(Vec<u8>, u32, u32)> = args.max_size.map(|[mw, mh]| {
             crate::coords::downscale_rgba(
-                &source_frame.rgba,
+                source_frame.rgba_slice(),
                 source_frame.width,
                 source_frame.height,
                 mw,
@@ -483,7 +491,11 @@ impl Daemon {
         });
         let (out_rgba, out_w, out_h): (&[u8], u32, u32) = match &downscaled {
             Some((rgba, w, h)) => (rgba.as_slice(), *w, *h),
-            None => (&source_frame.rgba, source_frame.width, source_frame.height),
+            None => (
+                source_frame.rgba_slice(),
+                source_frame.width,
+                source_frame.height,
+            ),
         };
         // Remember the pre-downscale dimensions, then release the pixel buffers as
         // soon as the image is encoded (they are ~22 MB each on a retina display).
@@ -867,7 +879,7 @@ impl Daemon {
             Vec::new()
         };
         let frame = self.backend.capture(display, &excludes).ok()?;
-        let crop = crop_rgba(&frame.rgba, frame.width, frame.height, roi).ok()?;
+        let crop = crop_rgba(frame.rgba_slice(), frame.width, frame.height, roi).ok()?;
         Some(hash_bytes(&crop))
     }
 

@@ -269,11 +269,7 @@ impl Backend for LinuxBackend {
                     rgba[d + 3] = 255;
                 }
             }
-            Ok(Frame {
-                width: display.width,
-                height: display.height,
-                rgba,
-            })
+            Ok(Frame::from_vec(display.width, display.height, rgba))
         })
     }
 

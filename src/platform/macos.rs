@@ -5,12 +5,14 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use objc2::AnyThread;
 use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AllocAnyThread, AnyThread, DefinedClass, define_class, msg_send};
 use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
@@ -27,12 +29,12 @@ use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
     CGWarpMouseCursorPosition,
 };
-use objc2_core_media::CMSampleBuffer;
+use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVImageBuffer;
 use objc2_foundation::{NSArray, NSError, NSMutableArray};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
-    SCWindow,
+    SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
@@ -57,6 +59,7 @@ pub struct MacBackend {
     registry: Mutex<HashMap<u64, SendAx>>,
     exclude_self: bool,
     exclude_apps: Vec<String>,
+    stream: Mutex<Option<StreamSession>>,
 }
 
 impl MacBackend {
@@ -65,6 +68,7 @@ impl MacBackend {
             registry: Mutex::new(HashMap::new()),
             exclude_self: true,
             exclude_apps: Vec::new(),
+            stream: Mutex::new(None),
         }
     }
 
@@ -140,93 +144,43 @@ impl Backend for MacBackend {
                 "Screen Recording is not granted to skydrive",
             ));
         }
-        let target_display_id: CGDirectDisplayID = display
-            .display_id
-            .parse()
-            .map_err(|_| ApiError::new(ErrorCode::NoDisplay, "invalid display id"))?;
-        let exclude_self = self.hide_self_window();
-        let exclude_apps = self.exclude_apps.clone();
-        let pixel_w = display.width;
-        let pixel_h = display.height;
-
-        // Phase 1: shareable content -> SCContentFilter + SCStreamConfiguration.
-        // Building these inside the completion handler is fine, but the screenshot
-        // request must NOT wait for a completion on the same queue (deadlock).
-        struct SendContent {
-            filter: *mut SCContentFilter,
-            config: *mut SCStreamConfiguration,
+        // Warm path: a running SCStream already produced a frame (no round-trip, no
+        // shareable-content query, no per-call ScreenCaptureKit allocations).
+        if let Some(frame) = self.try_stream_frame(display) {
+            return Ok(frame);
         }
-        unsafe impl Send for SendContent {}
 
-        let (tx_content, rx_content) =
-            std::sync::mpsc::sync_channel::<Result<SendContent, String>>(1);
-        let content_block = RcBlock::new(
-            move |content: *mut SCShareableContent, error: *mut NSError| {
-                let result = (|| -> Result<SendContent, String> {
-                    if content.is_null() {
-                        let msg = if error.is_null() {
-                            "ScreenCaptureKit returned no content".to_string()
-                        } else {
-                            unsafe { (*error).localizedDescription().to_string() }
-                        };
-                        return Err(msg);
-                    }
-                    let content = unsafe { &*content };
-                    let displays = unsafe { content.displays() };
-                    let sc_display = find_sc_display(&displays, target_display_id)?;
-                    let windows = unsafe { content.windows() };
-                    let excluded = collect_excluded_windows(&windows, exclude_self, &exclude_apps);
-                    let filter = unsafe {
-                        SCContentFilter::initWithDisplay_excludingWindows(
-                            SCContentFilter::alloc(),
-                            &sc_display,
-                            &excluded,
-                        )
-                    };
-                    let config = unsafe { SCStreamConfiguration::new() };
-                    unsafe {
-                        // SCDisplay::width/height are points; the API works in screenshot
-                        // pixels (SPEC §5), so scale to the monitor's pixel dimensions.
-                        config.setWidth(pixel_w as usize);
-                        config.setHeight(pixel_h as usize);
-                        config.setShowsCursor(false);
-                        config.setScalesToFit(false);
-                        // Ask for BGRA so the sample buffer's pixel buffer is directly
-                        // readable (the default is a planar YUV '420v' format).
-                        config.setPixelFormat(PIXEL_FORMAT_BGRA);
-                    }
-                    Ok(SendContent {
-                        filter: Retained::into_raw(filter),
-                        config: Retained::into_raw(config),
-                    })
-                })();
-                let _ = tx_content.send(result);
-            },
-        );
-        crate::log::info(format!(
-            "capture: requesting shareable content for display {target_display_id}"
-        ));
+        // Cold path: one-shot screenshot from a fresh filter/config (also seeds the
+        // stream for the next calls so a burst of observes/acts uses the warm path).
+        let (filter, config) =
+            shareable_filter_config(display, self.hide_self_window(), &self.exclude_apps, None)
+                .map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))?;
+
+        // Start the stream first so its pipeline warms while the one-shot screenshot
+        // is taken; subsequent captures within the idle window use the warm path.
+        let stream_config = unsafe { SCStreamConfiguration::new() };
         unsafe {
-            SCShareableContent::getShareableContentWithCompletionHandler(&content_block);
+            stream_config.setWidth(display.width as usize);
+            stream_config.setHeight(display.height as usize);
+            stream_config.setShowsCursor(false);
+            stream_config.setScalesToFit(false);
+            stream_config.setPixelFormat(PIXEL_FORMAT_BGRA);
+            stream_config
+                .setMinimumFrameInterval(CMTime::new(STREAM_FRAME_INTERVAL_MS as i64, 1000));
+            // Keep ScreenCaptureKit's frame queue shallow to limit its buffer pool.
+            stream_config.setQueueDepth(1);
         }
-        let content = match rx_content.recv_timeout(Duration::from_secs(4)) {
-            Ok(Ok(content)) => content,
-            Ok(Err(msg)) => return Err(ApiError::new(ErrorCode::CaptureDenied, msg)),
-            Err(_) => {
-                return Err(ApiError::new(
-                    ErrorCode::CaptureDenied,
-                    "ScreenCaptureKit shareable-content request timed out",
-                ));
+        let stream_start = Instant::now();
+        match self.ensure_stream(display, &filter, &stream_config) {
+            Ok(()) => crate::log::info(format!(
+                "stream start took {:.1} ms",
+                stream_start.elapsed().as_secs_f64() * 1000.0
+            )),
+            Err(msg) => {
+                crate::log::warn(format!("stream start failed (using cold capture): {msg}"))
             }
-        };
-        let filter = unsafe { Retained::<SCContentFilter>::from_raw(content.filter) }
-            .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "null content filter"))?;
-        let config = unsafe { Retained::<SCStreamConfiguration>::from_raw(content.config) }
-            .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "null stream configuration"))?;
+        }
 
-        // Phase 2: take the screenshot from this thread. The sample-buffer variant hands
-        // us the CVPixelBuffer directly, so the frame is copied exactly once into our
-        // RGBA vector (no CGImage / CFData copies of the ~22 MB frame).
         let (tx_shot, rx_shot) = std::sync::mpsc::sync_channel::<Result<Frame, String>>(1);
         let shot_block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
             let result = (|| -> Result<Frame, String> {
@@ -245,7 +199,7 @@ impl Backend for MacBackend {
             })();
             let _ = tx_shot.send(result);
         });
-        crate::log::info("capture: requesting screenshot");
+        crate::log::info("capture: cold screenshot");
         unsafe {
             SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
                 &filter,
@@ -253,11 +207,13 @@ impl Backend for MacBackend {
                 Some(&shot_block),
             );
         }
-        let result = match rx_shot.recv_timeout(Duration::from_secs(5)) {
-            Ok(result) => result,
-            Err(_) => Err("screenshot timed out".to_string()),
-        };
-        result.map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))
+        match rx_shot.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result.map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg)),
+            Err(_) => Err(ApiError::new(
+                ErrorCode::CaptureDenied,
+                "screenshot timed out",
+            )),
+        }
     }
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {
@@ -558,6 +514,365 @@ impl MacBackend {
     }
 }
 
+/// Stream frames are produced at this interval while a capture burst is active.
+const STREAM_FRAME_INTERVAL_MS: u64 = 100;
+/// Stop the stream this long after the last capture so idle CPU returns to ~0.
+const STREAM_IDLE_TIMEOUT_MS: u64 = 6_000;
+/// How long a warm capture waits for a frame before falling back to a cold shot.
+const STREAM_FRAME_WAIT: Duration = Duration::from_millis(400);
+
+/// SCStream is an ObjC object; the daemon's single-writer lock serialises access, so
+/// moving the retained handle between the worker, watchdog and delegate threads is sound.
+struct SendStream(Retained<SCStream>);
+unsafe impl Send for SendStream {}
+unsafe impl Sync for SendStream {}
+
+/// A retained ScreenCaptureKit frame (IOSurface-backed CVPixelBuffer). Retaining it is
+/// cheap; the BGRA->RGBA copy happens only when a capture actually consumes it.
+struct SendImageBuffer(CFRetained<CVImageBuffer>);
+unsafe impl Send for SendImageBuffer {}
+unsafe impl Sync for SendImageBuffer {}
+
+struct StreamShared {
+    display_id: String,
+    latest: Mutex<Option<SendImageBuffer>>,
+    last_used_ms: AtomicU64,
+    generation: AtomicU64,
+    active: AtomicBool,
+    seq: AtomicU64,
+    stream: Mutex<Option<SendStream>>,
+    output: Mutex<Option<Retained<StreamOutput>>>,
+}
+
+static NEXT_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+struct StreamSession {
+    display_id: String,
+    shared: Arc<StreamShared>,
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        // Stop the SCStream (and its capture pipeline) when the session is replaced or
+        // dropped; just flipping `active` would leave the stream running and leak it.
+        stop_stream(&self.shared);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Pure helper so the idle-stop rule is unit-testable.
+fn stream_idle_expired(last_used_ms: u64, now_ms: u64, idle_timeout_ms: u64) -> bool {
+    now_ms.saturating_sub(last_used_ms) >= idle_timeout_ms
+}
+
+struct StreamOutputIvars {
+    shared: Arc<StreamShared>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "SkyDriveStreamOutput"]
+    #[ivars = StreamOutputIvars]
+    struct StreamOutput;
+
+    unsafe impl NSObjectProtocol for StreamOutput {}
+
+    unsafe impl SCStreamOutput for StreamOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn stream_did_output_sample_buffer(
+            &self,
+            _stream: &SCStream,
+            sample_buffer: &CMSampleBuffer,
+            of_type: SCStreamOutputType,
+        ) {
+            if of_type != SCStreamOutputType::Screen {
+                return;
+            }
+            let shared = &self.ivars().shared;
+            if !shared.active.load(Ordering::SeqCst) {
+                return;
+            }
+            // Retain the pixel buffer only — no per-frame pixel copy on this thread.
+            let Some(image_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
+                return;
+            };
+            *shared.latest.lock().unwrap() = Some(SendImageBuffer(image_buffer));
+            shared.seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+);
+
+impl StreamOutput {
+    fn new(shared: Arc<StreamShared>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(StreamOutputIvars { shared });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Build the SCContentFilter + SCStreamConfiguration for a display (shareable content).
+fn shareable_filter_config(
+    display: &DisplayInfo,
+    exclude_self: bool,
+    exclude_apps: &[String],
+    min_frame_interval_ms: Option<u64>,
+) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), String> {
+    let target_display_id: CGDirectDisplayID = display
+        .display_id
+        .parse()
+        .map_err(|_| "invalid display id".to_string())?;
+    let pixel_w = display.width;
+    let pixel_h = display.height;
+    let exclude_apps = exclude_apps.to_vec();
+
+    struct SendContent {
+        filter: *mut SCContentFilter,
+        config: *mut SCStreamConfiguration,
+    }
+    unsafe impl Send for SendContent {}
+
+    let (tx_content, rx_content) = std::sync::mpsc::sync_channel::<Result<SendContent, String>>(1);
+    let content_block = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            let result = (|| -> Result<SendContent, String> {
+                if content.is_null() {
+                    let msg = if error.is_null() {
+                        "ScreenCaptureKit returned no content".to_string()
+                    } else {
+                        unsafe { (*error).localizedDescription().to_string() }
+                    };
+                    return Err(msg);
+                }
+                let content = unsafe { &*content };
+                let displays = unsafe { content.displays() };
+                let sc_display = find_sc_display(&displays, target_display_id)?;
+                let windows = unsafe { content.windows() };
+                let excluded = collect_excluded_windows(&windows, exclude_self, &exclude_apps);
+                let filter = unsafe {
+                    SCContentFilter::initWithDisplay_excludingWindows(
+                        SCContentFilter::alloc(),
+                        &sc_display,
+                        &excluded,
+                    )
+                };
+                let config = unsafe { SCStreamConfiguration::new() };
+                unsafe {
+                    // SCDisplay::width/height are points; the API works in screenshot
+                    // pixels (SPEC §5), so scale to the monitor's pixel dimensions.
+                    config.setWidth(pixel_w as usize);
+                    config.setHeight(pixel_h as usize);
+                    config.setShowsCursor(false);
+                    config.setScalesToFit(false);
+                    // BGRA so the sample buffer's pixel buffer is directly readable
+                    // (the default is a planar YUV '420v' format).
+                    config.setPixelFormat(PIXEL_FORMAT_BGRA);
+                    if let Some(interval_ms) = min_frame_interval_ms {
+                        config.setMinimumFrameInterval(CMTime::new(interval_ms as i64, 1000));
+                    }
+                }
+                Ok(SendContent {
+                    filter: Retained::into_raw(filter),
+                    config: Retained::into_raw(config),
+                })
+            })();
+            let _ = tx_content.send(result);
+        },
+    );
+    crate::log::info(format!(
+        "capture: requesting shareable content for display {target_display_id}"
+    ));
+    unsafe {
+        SCShareableContent::getShareableContentWithCompletionHandler(&content_block);
+    }
+    let content = match rx_content.recv_timeout(Duration::from_secs(4)) {
+        Ok(Ok(content)) => content,
+        Ok(Err(msg)) => return Err(msg),
+        Err(_) => return Err("ScreenCaptureKit shareable-content request timed out".to_string()),
+    };
+    let filter = unsafe { Retained::<SCContentFilter>::from_raw(content.filter) }
+        .ok_or_else(|| "null content filter".to_string())?;
+    let config = unsafe { Retained::<SCStreamConfiguration>::from_raw(content.config) }
+        .ok_or_else(|| "null stream configuration".to_string())?;
+    Ok((filter, config))
+}
+
+impl MacBackend {
+    /// Warm path: convert the newest streaming pixel buffer into an RGBA frame,
+    /// waiting briefly for the first frame right after the stream starts.
+    fn try_stream_frame(&self, display: &DisplayInfo) -> Option<Frame> {
+        let shared = {
+            let guard = self.stream.lock().unwrap();
+            let session = guard.as_ref()?;
+            if session.display_id != display.display_id
+                || !session.shared.active.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            session.shared.clone()
+        };
+        shared.last_used_ms.store(now_ms(), Ordering::SeqCst);
+        let deadline = Instant::now() + STREAM_FRAME_WAIT;
+        loop {
+            // Keep the newest pixel buffer in the slot: ScreenCaptureKit only delivers
+            // new frames when the display content changes, so an unchanged screen must
+            // keep returning the last frame instead of waiting for a frame that never
+            // comes. Retain a reference so the lock can be released during conversion.
+            let buffer = {
+                let guard = shared.latest.lock().unwrap();
+                guard
+                    .as_ref()
+                    .map(|b| SendImageBuffer(unsafe { CFRetained::retain(NonNull::from(&*b.0)) }))
+            };
+            if let Some(buffer) = buffer {
+                match cvpixelbuffer_to_rgba(&buffer.0) {
+                    Ok(frame) => return Some(frame),
+                    Err(err) => {
+                        crate::log::warn(format!("stream frame conversion failed: {err}"));
+                        return None;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Start the SCStream for a display using an existing filter/config.
+    fn ensure_stream(
+        &self,
+        display: &DisplayInfo,
+        filter: &SCContentFilter,
+        config: &SCStreamConfiguration,
+    ) -> Result<(), String> {
+        {
+            let guard = self.stream.lock().unwrap();
+            if let Some(session) = guard.as_ref() {
+                if session.display_id == display.display_id
+                    && session.shared.active.load(Ordering::SeqCst)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        // Drop any stale session (stopping its stream) before starting a new one.
+        let stale = self.stream.lock().unwrap().take();
+        drop(stale);
+
+        let generation = NEXT_STREAM_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::new(StreamShared {
+            display_id: display.display_id.clone(),
+            latest: Mutex::new(None),
+            last_used_ms: AtomicU64::new(now_ms()),
+            generation: AtomicU64::new(generation),
+            active: AtomicBool::new(true),
+            seq: AtomicU64::new(0),
+            stream: Mutex::new(None),
+            output: Mutex::new(None),
+        });
+        let output = StreamOutput::new(shared.clone());
+        let queue = dispatch2::DispatchQueue::new("com.rustchatbot.skydrive.capture", None);
+        let stream = unsafe {
+            SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), filter, config, None)
+        };
+        unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|e| format!("addStreamOutput: {}", e.localizedDescription()))?;
+        }
+        *shared.stream.lock().unwrap() = Some(SendStream(stream.clone()));
+        *shared.output.lock().unwrap() = Some(output);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let start_block = RcBlock::new(move |error: *mut NSError| {
+            let result = if error.is_null() {
+                Ok(())
+            } else {
+                Err(unsafe { (*error).localizedDescription().to_string() })
+            };
+            let _ = tx.send(result);
+        });
+        unsafe {
+            stream.startCaptureWithCompletionHandler(Some(&start_block));
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                stop_stream(&shared);
+                return Err(format!("startCapture: {err}"));
+            }
+            Err(_) => {
+                stop_stream(&shared);
+                return Err("startCapture timed out".to_string());
+            }
+        }
+        crate::log::info(format!(
+            "stream started for display {} (gen {generation})",
+            display.display_id
+        ));
+
+        // Idle watchdog: stop the stream once no capture has used it for a while.
+        let watchdog = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("skydrive-stream-idle".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if !watchdog.active.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if stream_idle_expired(
+                        watchdog.last_used_ms.load(Ordering::SeqCst),
+                        now_ms(),
+                        STREAM_IDLE_TIMEOUT_MS,
+                    ) {
+                        crate::log::info("stream idle timeout; stopping capture stream");
+                        stop_stream(&watchdog);
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            crate::log::warn(format!("stream watchdog spawn failed: {err}"));
+        }
+
+        *self.stream.lock().unwrap() = Some(StreamSession {
+            display_id: display.display_id.clone(),
+            shared,
+        });
+        Ok(())
+    }
+}
+
+fn stop_stream(shared: &Arc<StreamShared>) {
+    if !shared.active.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let stream = shared.stream.lock().unwrap().take();
+    if let Some(SendStream(stream)) = stream {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let block = RcBlock::new(move |_error: *mut NSError| {
+            let _ = tx.send(());
+        });
+        unsafe {
+            stream.stopCaptureWithCompletionHandler(Some(&block));
+        }
+        let _ = rx.recv_timeout(Duration::from_millis(800));
+    }
+    *shared.output.lock().unwrap() = None;
+    shared.latest.lock().unwrap().take();
+}
+
 fn event_source() -> Option<CFRetained<CGEventSource>> {
     CGEventSource::new(CGEventSourceStateID::HIDSystemState)
 }
@@ -658,8 +973,12 @@ unsafe extern "C" {
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
-/// Copy a ScreenCaptureKit CVPixelBuffer (BGRA) into RGBA8 with a single frame copy.
-fn cvpixelbuffer_to_rgba(image_buffer: &CVImageBuffer) -> Result<Frame, String> {
+/// Copy a ScreenCaptureKit CVPixelBuffer (BGRA) into RGBA8 with a single frame copy
+/// (optionally reusing an existing allocation).
+fn cvpixelbuffer_to_rgba_into(
+    image_buffer: &CVImageBuffer,
+    reuse: Option<Vec<u8>>,
+) -> Result<(Vec<u8>, u32, u32), String> {
     let pixel_buffer = (image_buffer as *const CVImageBuffer) as *mut c_void;
     let format = unsafe { CVPixelBufferGetPixelFormatType(pixel_buffer) };
     if format != PIXEL_FORMAT_BGRA {
@@ -672,7 +991,7 @@ fn cvpixelbuffer_to_rgba(image_buffer: &CVImageBuffer) -> Result<Frame, String> 
     if locked != 0 {
         return Err(format!("CVPixelBufferLockBaseAddress failed: {locked}"));
     }
-    let result = (|| -> Result<Frame, String> {
+    let result = (|| -> Result<(Vec<u8>, u32, u32), String> {
         let width = unsafe { CVPixelBufferGetWidth(pixel_buffer) };
         let height = unsafe { CVPixelBufferGetHeight(pixel_buffer) };
         let row_bytes = unsafe { CVPixelBufferGetBytesPerRow(pixel_buffer) };
@@ -680,7 +999,15 @@ fn cvpixelbuffer_to_rgba(image_buffer: &CVImageBuffer) -> Result<Frame, String> 
         if width == 0 || height == 0 || base.is_null() || row_bytes < width * 4 {
             return Err("empty or malformed pixel buffer".to_string());
         }
-        let mut rgba = vec![0u8; width * height * 4];
+        let len = width * height * 4;
+        let mut rgba = match reuse {
+            Some(mut buffer) if buffer.len() == len => {
+                buffer.clear();
+                buffer.resize(len, 0);
+                buffer
+            }
+            _ => vec![0u8; len],
+        };
         // SAFETY: the buffer is locked read-only for `row_bytes * height` bytes.
         let source = unsafe { std::slice::from_raw_parts(base, row_bytes * height) };
         for y in 0..height {
@@ -688,23 +1015,23 @@ fn cvpixelbuffer_to_rgba(image_buffer: &CVImageBuffer) -> Result<Frame, String> 
             let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
             for x in 0..width {
                 let s = x * 4;
-                let d = x * 4;
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = src_row[s + 3];
+                dst_row[s] = src_row[s + 2];
+                dst_row[s + 1] = src_row[s + 1];
+                dst_row[s + 2] = src_row[s];
+                dst_row[s + 3] = src_row[s + 3];
             }
         }
-        Ok(Frame {
-            width: width as u32,
-            height: height as u32,
-            rgba,
-        })
+        Ok((rgba, width as u32, height as u32))
     })();
     unsafe {
         CVPixelBufferUnlockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
     }
     result
+}
+
+fn cvpixelbuffer_to_rgba(image_buffer: &CVImageBuffer) -> Result<Frame, String> {
+    let (rgba, width, height) = cvpixelbuffer_to_rgba_into(image_buffer, None)?;
+    Ok(Frame::from_vec(width, height, rgba))
 }
 
 fn mouse_events(button: Button) -> (CGEventType, CGEventType, CGMouseButton) {
@@ -972,5 +1299,18 @@ fn walk_ax(
         if let Ok(child) = child.downcast::<AXUIElement>() {
             walk_ax(&child, out, registry, depth + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_idle_rule() {
+        assert!(!stream_idle_expired(1_000, 1_500, 6_000));
+        assert!(!stream_idle_expired(1_000, 6_999, 6_000));
+        assert!(stream_idle_expired(1_000, 7_000, 6_000));
+        assert!(stream_idle_expired(1_000, 100_000, 6_000));
     }
 }

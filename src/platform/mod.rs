@@ -1,6 +1,8 @@
 // 0BSD — see LICENSE.
 //! Platform backends: capture, input, semantics behind one trait.
 
+use std::sync::Arc;
+
 use crate::api::{ApiError, Button, Capabilities, DisplayOut};
 use crate::keys::Chord;
 
@@ -42,12 +44,35 @@ impl DisplayInfo {
     }
 }
 
-/// RGBA8 pixels, top-left origin.
+/// RGBA8 pixels, top-left origin. `rgba` is shared (`Arc`) so the streaming
+/// capture path can hand out frames without copying ~22 MB per observe.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl Frame {
+    pub fn from_vec(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Arc::new(rgba),
+        }
+    }
+
+    pub fn from_shared(width: u32, height: u32, rgba: Arc<Vec<u8>>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    pub fn rgba_slice(&self) -> &[u8] {
+        self.rgba.as_slice()
+    }
 }
 
 #[derive(Debug, Clone)]

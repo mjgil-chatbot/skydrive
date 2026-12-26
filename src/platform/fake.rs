@@ -272,11 +272,7 @@ impl Backend for FakeBackend {
                 rgba[i + 3] = 255;
             }
         }
-        Ok(Frame {
-            width: w,
-            height: h,
-            rgba,
-        })
+        Ok(Frame::from_vec(w, h, rgba))
     }
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {

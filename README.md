@@ -114,6 +114,11 @@ with `KeepAlive`/`Restart=always`.
   the pixels change *or* the accessibility state fingerprint changes within 300 ms
   (AXPress of a button that updates another control changes no pixels in the button's
   own bbox), falling back to the pixel check otherwise.
+* **Fast capture loop.** On macOS the first (cold) observe starts a `SCStream` and takes a
+  `SCScreenshotManager` screenshot; subsequent captures within the 6 s idle window convert
+  the newest retained streaming `CVPixelBuffer` directly (no shareable-content query, no
+  per-call ScreenCaptureKit allocation). An idle watchdog stops the stream so idle CPU
+  returns to ~0 %.
 * **Bounded & cancellable.** A batch (`update`) is ≤ 12 steps and ≤ 25 s, and each step
   is bounded to ≤ 2 s (typing delays are shortened to fit, `hold` is capped; a step that
   still overruns reports typed `timeout`). A failed step does not abort the batch unless
@@ -147,7 +152,7 @@ with `KeepAlive`/`Restart=always`.
 
 | Platform | Capture | Input | Semantics (elements) |
 |---|---|---|---|
-| macOS 14+ | ScreenCaptureKit sample buffer (`SCScreenshotManager` → `CVPixelBuffer` BGRA, single frame copy, HUD/self excluded) | CGEvent (mouse, keyboard, unicode typing), AX `press`/`focus` | AXUIElement walk of the focused window |
+| macOS 14+ | Streaming `SCStream` (`SCStreamOutput` delegate, retained BGRA `CVPixelBuffer`, on-demand start, stopped after 6 s idle) with cold `SCScreenshotManager` fallback/first capture; HUD/self excluded | CGEvent (mouse, keyboard, unicode typing), AX `press`/`focus` | AXUIElement walk of the focused window |
 | Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree, `press`/`focus`; compile-checked for `x86_64-unknown-linux-gnu`, not runtime-tested) |
 | Linux Wayland (no X11) | — | — | `no_display` |
 | Test / CI | `SKYDRIVE_BACKEND=fake` deterministic backend | recorded to `SKYDRIVE_FAKE_LOG` | fixture JSON |
@@ -194,8 +199,8 @@ redaction, unwritable-dir degraded, `--speed` pacing), log file output, MCP stdi
 handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`,
 `permissions request/status`, LaunchAgent unit install, `return_observation`, replay
 `--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, AX
-state fingerprint landing for `press`/`focus`, and doctor permission hints + measured
-CPU/RSS.
+state fingerprint landing for `press`/`focus`, stream idle-stop rule, warm/cold
+`doctor.measured` timings, and doctor permission hints + measured CPU/RSS.
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
@@ -216,21 +221,25 @@ the focused element; clicking into an already-focused empty field correctly repo
 
 | Metric | Value |
 |---|---|
-| capture (2940×1912, ScreenCaptureKit sample buffer) | 51–110 ms (spec target ≤30 ms at 1080p; retina 5.6 MP) |
-| PNG encode + base64 | 15–18 ms |
-| observe round-trip (daemon-side, capture + PNG + base64) | 65–128 ms (`doctor.measured.observe_ms`) |
-| idle CPU (500 ms sample) | 0.01–0.35 % (0.0 % with `hud = false`) |
-| peak RSS | ~93–102 MB while capturing (one 22.5 MB RGBA frame + ScreenCaptureKit's pixel buffer), ~42 MB idle with HUD, 12 MB with `hud = false` |
+| capture — cold (2940×1912, `SCScreenshotManager`) | 110–190 ms (first observe after idle) |
+| capture — warm (streaming `SCStream` frame) | 3–6 ms (`doctor.measured.capture_warm_ms`) |
+| PNG encode + base64 | 14–24 ms |
+| observe round-trip — cold | 160–190 ms (`doctor.measured.observe_ms`) |
+| observe round-trip — warm | **14–27 ms** (`doctor.measured.observe_warm_ms`; spec target ≤30 ms) |
+| idle CPU after stream stops | 0.0–0.1 % (0.0 % with `hud = false`) |
+| active stream CPU (measured while capturing) | 0.2–0.3 % |
+| peak RSS (stream active) | ~114 MB (ScreenCaptureKit stream buffer pool + one 22.5 MB RGBA copy); ~44 MB idle with HUD, 12 MB with `hud = false` |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-1. **Capture latency / peak RSS** — 51–110 ms capture (65–128 ms observe round-trip) and
-   ~93–102 MB peak vs the §19 nominal budgets (30 ms @1080p, 60 MB). One-copy sample-buffer
-   capture is in place (`SCScreenshotManager` → BGRA `CVPixelBuffer` copied once into the
-   RGBA frame, JSON reply serialized without intermediate clones). Next step: a streaming
-   `SCStream` delegate with a reused buffer pool, started on demand and stopped after a
-   short idle window so idle CPU stays ~0.
+1. **Peak RSS while streaming** — warm observe is now 14–27 ms (meets the ≤30 ms target)
+   and idle CPU is ~0 %, but peak RSS during an active stream is ~114 MB vs the 60 MB
+   budget: ScreenCaptureKit's own IOSurface buffer pool plus the retained BGRA pixel
+   buffer and our 22.5 MB RGBA copy on a 2940×1912 display. Next: investigate whether
+   `SCStreamConfiguration` can shrink the pool further (e.g. `scalesToFit`/scaled
+   capture, `SCCaptureResolutionType`), or add an opt-in "screenshot-only" capture mode
+   for low-memory machines.
 2. **Linux AT-SPI runtime validation** — implemented over D-Bus and compile-checked for
    `x86_64-unknown-linux-gnu`; needs a run on a real X11 desktop with `at-spi2-core`.
 3. **Wayland ScreenCast-portal capture** — `org.freedesktop.portals.ScreenCast` + PipeWire
@@ -249,10 +258,11 @@ the focused element; clicking into an already-focused empty field correctly repo
   `at-spi2-core` to confirm behavior (it needs the `zbus` dependency, Linux-only).
 * Wayland capture via the ScreenCast portal is not implemented — a Wayland session
   without X11 reports `no_display` (and `act` returns typed `input_unavailable`).
-* Capture latency (51–110 ms at 2940×1912) and peak RSS during capture (~93–103 MB) still
-  exceed the nominal §19 budgets (30 ms at 1080p, 60 MB): the per-call
-  `SCScreenshotManager` round-trip and ScreenCaptureKit's internal pixel buffer dominate.
-  A streaming `SCStream` capture path with reused buffers is the remaining optimization.
+* Peak RSS during an active capture stream (~114 MB at 2940×1912) still exceeds the §19
+  60 MB budget: ScreenCaptureKit's stream buffer pool and the 22.5 MB RGBA frame dominate.
+  Warm observe latency (14–27 ms) meets the ≤30 ms target; cold observe is 160–190 ms.
+* Streaming only produces new frames when the display content changes; an unchanged
+  screen returns the most recent frame (correct, but timestamps aren't tracked).
 * `focused` prefers an element's own `AXFocused` flag and otherwise appends the system
   `AXFocusedUIElement` as an extra element when it falls outside the bounded walk; it is
   `null` only when the app exposes no focused UI element at all.
