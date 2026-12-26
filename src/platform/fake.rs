@@ -45,6 +45,7 @@ pub struct FakeBackend {
     static_frames: bool,
     no_display: bool,
     no_capture: bool,
+    slow_ms: u64,
     displays_override: Mutex<Option<Vec<DisplayInfo>>>,
 }
 
@@ -85,7 +86,17 @@ impl FakeBackend {
             static_frames: env_flag("SKYDRIVE_FAKE_STATIC"),
             no_display: env_flag("SKYDRIVE_FAKE_NO_DISPLAY"),
             no_capture: env_flag("SKYDRIVE_FAKE_NO_CAPTURE"),
+            slow_ms: std::env::var("SKYDRIVE_FAKE_SLOW_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0),
             displays_override: Mutex::new(displays_override),
+        }
+    }
+
+    fn maybe_slow(&self) {
+        if self.slow_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.slow_ms));
         }
     }
 
@@ -247,12 +258,14 @@ impl Backend for FakeBackend {
     }
 
     fn move_pointer(&self, gx: f64, gy: f64) -> Result<(), ApiError> {
+        self.maybe_slow();
         *self.pointer.lock().unwrap() = (gx, gy);
         self.log(json!({"action": "move", "x": gx, "y": gy}));
         Ok(())
     }
 
     fn click(&self, gx: f64, gy: f64, button: Button, count: u32) -> Result<(), ApiError> {
+        self.maybe_slow();
         *self.pointer.lock().unwrap() = (gx, gy);
         self.action_counter.fetch_add(1, Ordering::SeqCst);
         self.log(json!({"action": "click", "x": gx, "y": gy, "button": button, "count": count}));
@@ -274,6 +287,7 @@ impl Backend for FakeBackend {
     }
 
     fn key(&self, chord: &Chord) -> Result<(), ApiError> {
+        self.maybe_slow();
         self.action_counter.fetch_add(1, Ordering::SeqCst);
         self.log(json!({"action": "key", "key": chord.key, "modifiers": chord.modifiers.iter().map(|m| m.name()).collect::<Vec<_>>()}));
         Ok(())
@@ -291,6 +305,7 @@ impl Backend for FakeBackend {
     }
 
     fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), ApiError> {
+        self.maybe_slow();
         self.action_counter.fetch_add(1, Ordering::SeqCst);
         self.log(json!({"action": "type", "text": text, "delay_ms": delay_ms}));
         Ok(())

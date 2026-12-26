@@ -13,3 +13,4 @@ pub mod platform;
 pub mod png_util;
 pub mod record;
 pub mod ring;
+pub mod sysinfo;

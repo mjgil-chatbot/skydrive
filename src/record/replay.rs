@@ -89,22 +89,49 @@ fn frame_selected(
 
 /// Plain-text step table.
 pub fn render_table(rec: &LoadedRecording) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
+    let mut out = Vec::new();
+    let _ = render_table_paced(rec, None, &mut out);
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Plain-text step table, optionally paced by `speed` (simulated wall-clock factor
+/// over the recorded timestamps). Replay never re-executes input; pacing only
+/// changes how fast the table is printed.
+pub fn render_table_paced(
+    rec: &LoadedRecording,
+    speed: Option<f64>,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    writeln!(
         out,
         "recording {} (unclean: {}, events: {}, frames: {})",
         rec.dir.display(),
         rec.unclean,
         rec.events.len(),
         rec.frames.len()
-    );
-    let _ = writeln!(
+    )?;
+    writeln!(
         out,
         "{:>5}  {:<22}  {:<13}  {:<24}  {:<6}  {}",
         "seq", "ts", "kind", "target", "landed", "error"
-    );
+    )?;
+    let factor = speed.filter(|s| *s > 0.0);
+    let mut previous_ts: Option<chrono::DateTime<chrono::Utc>> = None;
     for fact in &rec.events {
-        let _ = writeln!(
+        if let Some(factor) = factor {
+            if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&fact.ts) {
+                let ts = ts.with_timezone(&chrono::Utc);
+                if let Some(prev) = previous_ts {
+                    let gap_ms = (ts - prev).num_milliseconds().max(0) as u64;
+                    let sleep_ms = ((gap_ms as f64) / factor).round() as u64;
+                    if sleep_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms.min(60_000)));
+                    }
+                }
+                previous_ts = Some(ts);
+            }
+        }
+        writeln!(
             out,
             "{:>5}  {:<22}  {:<13}  {:<24}  {:<6}  {}",
             fact.seq,
@@ -117,9 +144,9 @@ pub fn render_table(rec: &LoadedRecording) -> String {
                 None => "-".to_string(),
             },
             fact.error.clone().unwrap_or_default(),
-        );
+        )?;
     }
-    out
+    out.flush()
 }
 
 /// Self-contained static HTML report (no network, no JS).

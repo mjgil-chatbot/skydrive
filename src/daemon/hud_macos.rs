@@ -1,6 +1,7 @@
 // 0BSD — see LICENSE.
-//! macOS HUD pill + click-through annotation overlay. Both windows are AppKit
-//! panels created and pumped on the process main thread; failure is reported, never fatal.
+#![allow(unused_unsafe)]
+//! macOS menu-bar status item + click-through annotation overlay. Both are AppKit
+//! objects created and pumped on the process main thread; failure is reported, never fatal.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,117 +10,114 @@ use std::time::Instant;
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSImage, NSImageView, NSPanel, NSScreen, NSTextField,
+    NSBackingStoreType, NSColor, NSEvent, NSImage, NSImageView, NSMenu, NSMenuItem, NSPanel,
+    NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusBarButton, NSStatusItem,
     NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
 use crate::daemon::hud::{OverlayShape, OverlayState};
 
-pub struct MacHud {
-    panel: Retained<NSPanel>,
-    label: Retained<NSTextField>,
-    overlay_panel: Retained<NSPanel>,
-    overlay_view: Retained<NSImageView>,
+struct OverlayScreen {
     frame: NSRect,
+    panel: Retained<NSPanel>,
+    view: Retained<NSImageView>,
+}
+
+pub struct MacHud {
+    status_bar: Retained<NSStatusBar>,
+    status_item: Retained<NSStatusItem>,
+    status_item_button: Retained<NSStatusBarButton>,
+    status_line: Retained<NSMenuItem>,
+    overlay_screens: Vec<OverlayScreen>,
     main_top: f64,
 }
 
+// Embedded menu-bar icon: the Gemini-generated cloud creature from the user's
+// Downloads, rasterized at 512px, white knocked out, contrast-stretched, and
+// reduced to a 44x44 template mask (alpha = inverse luminance).
+const MENU_ICON_PNG: &[u8] = include_bytes!("../../assets/menu-icon.png");
+
 impl MacHud {
-    /// Create the overlays on the current (main) thread.
-    pub fn create(initial: &str, anchor: &str) -> Result<Self, String> {
+    /// Create the overlays on the current (main) thread. `initial` seeds the
+    /// status line; `anchor` is accepted for cross-platform call symmetry and
+    /// ignored (the menu bar owns its own position).
+    pub fn create(initial: &str, _anchor: &str) -> Result<Self, String> {
         unsafe {
             let Some(mtm) = MainThreadMarker::new() else {
                 return Err("HUD requires the main thread".into());
             };
             let screen = NSScreen::mainScreen(mtm)
                 .ok_or_else(|| "no screen available for HUD".to_string())?;
-            let visible = screen.visibleFrame();
             let frame = screen.frame();
             let main_top = frame.origin.y + frame.size.height;
 
-            let width = 180.0_f64;
-            let height = 28.0_f64;
-            let margin = 12.0_f64;
-            let (x, y) = match anchor {
-                "top-left" => (
-                    visible.origin.x + margin,
-                    visible.origin.y + visible.size.height - height - margin,
-                ),
-                "bottom-left" => (visible.origin.x + margin, visible.origin.y + margin),
-                "bottom-right" => (
-                    visible.origin.x + visible.size.width - width - margin,
-                    visible.origin.y + margin,
-                ),
-                _ => (
-                    visible.origin.x + visible.size.width - width - margin,
-                    visible.origin.y + visible.size.height - height - margin,
-                ),
+            // Menu-bar status item: the embedded icon as a template image that
+            // adapts to light/dark menu bars.
+            let status_bar = NSStatusBar::systemStatusBar();
+            let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
+            let Some(status_item_button) = status_item.button(mtm) else {
+                return Err("status item has no button".into());
             };
-
-            let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc(),
-                NSRect {
-                    origin: NSPoint { x, y },
-                    size: NSSize { width, height },
-                },
-                NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-                NSBackingStoreType::Buffered,
-                false,
+            let data = NSData::initWithBytes_length(
+                NSData::alloc(),
+                MENU_ICON_PNG.as_ptr() as *const std::ffi::c_void,
+                MENU_ICON_PNG.len(),
             );
-            panel.setLevel(3); // NSFloatingWindowLevel
-            panel.setIgnoresMouseEvents(true);
-            panel.setOpaque(false);
-            panel.setHasShadow(false);
-            panel.setHidesOnDeactivate(false);
+            let image = NSImage::initWithData(NSImage::alloc(), &data)
+                .ok_or_else(|| "embedded menu icon failed to decode".to_string())?;
+            image.setTemplate(true);
+            image.setSize(NSSize::new(18.0, 18.0));
+            status_item_button.setImage(Some(&image));
+            status_item_button.setToolTip(Some(&NSString::from_str(initial)));
 
-            let label: Retained<NSTextField> = NSTextField::initWithFrame(
-                mtm.alloc(),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
-            );
-            label.setStringValue(&NSString::from_str(initial));
-            label.setBezeled(false);
-            label.setDrawsBackground(false);
-            label.setEditable(false);
-            label.setSelectable(false);
-            label.setTextColor(Some(&NSColor::whiteColor()));
-            label.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(12.0)));
-            panel.setContentView(Some(&label));
-            panel.setBackgroundColor(Some(&NSColor::colorWithRed_green_blue_alpha(
-                0.0, 0.0, 0.0, 0.55,
-            )));
-            panel.orderFrontRegardless();
+            // Dropdown menu: header, separator, and a live status line.
+            let status_menu = NSMenu::new(mtm);
+            let header = NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(initial), mtm);
+            status_menu.addItem(&header);
+            status_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let status_line = NSMenuItem::new(mtm);
+            status_line.setTitle(&NSString::from_str(initial));
+            status_line.setEnabled(false);
+            status_menu.addItem(&status_line);
+            status_item.setMenu(Some(&status_menu));
 
-            // Full-screen transparent click-through overlay for annotation shapes.
-            let overlay_panel: Retained<NSPanel> =
-                NSPanel::initWithContentRect_styleMask_backing_defer(
+            // One full-screen transparent click-through overlay per display so shapes
+            // render on every monitor, not just the primary one.
+            let screens = NSScreen::screens(mtm);
+            let mut overlay_screens = Vec::new();
+            for i in 0..screens.count() {
+                let screen = screens.objectAtIndex(i);
+                let frame = screen.frame();
+                let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
                     mtm.alloc(),
                     frame,
                     NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
                     NSBackingStoreType::Buffered,
                     false,
                 );
-            overlay_panel.setLevel(25); // NSStatusWindowLevel
-            overlay_panel.setIgnoresMouseEvents(true);
-            overlay_panel.setOpaque(false);
-            overlay_panel.setHasShadow(false);
-            overlay_panel.setHidesOnDeactivate(false);
-            overlay_panel.setBackgroundColor(Some(&NSColor::clearColor()));
-
-            let overlay_view: Retained<NSImageView> = NSImageView::initWithFrame(
-                mtm.alloc(),
-                NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
-            );
-            overlay_view.setEditable(false);
-            overlay_panel.setContentView(Some(&overlay_view));
-            overlay_panel.orderOut(None);
+                panel.setLevel(25); // NSStatusWindowLevel
+                panel.setIgnoresMouseEvents(true);
+                panel.setOpaque(false);
+                panel.setHasShadow(false);
+                panel.setHidesOnDeactivate(false);
+                panel.setBackgroundColor(Some(&NSColor::clearColor()));
+                let view: Retained<NSImageView> = NSImageView::initWithFrame(
+                    mtm.alloc(),
+                    NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
+                );
+                view.setEditable(false);
+                panel.setContentView(Some(&view));
+                panel.orderOut(None);
+                overlay_screens.push(OverlayScreen { frame, panel, view });
+            }
 
             Ok(Self {
-                panel,
-                label,
-                overlay_panel,
-                overlay_view,
-                frame,
+                status_bar,
+                status_item,
+                status_item_button,
+                status_line,
+                overlay_screens,
                 main_top,
             })
         }
@@ -139,13 +137,15 @@ impl MacHud {
                 if *slot != last_text {
                     last_text = slot.clone();
                     unsafe {
-                        self.label.setStringValue(&NSString::from_str(&last_text));
+                        let ns = NSString::from_str(&last_text);
+                        self.status_line.setTitle(&ns);
+                        self.status_item_button.setToolTip(Some(&ns));
                     }
                 }
             }
 
             // Expire / hover-clear annotations, repaint when the state version changes.
-            let (render, clear_now) = {
+            let (renders, visible) = {
                 let mut state = overlay.lock().unwrap();
                 let mut dirty = state.version != last_version;
                 let mut clear = false;
@@ -156,7 +156,7 @@ impl MacHud {
                         }
                     }
                     if state.hover_to_clear {
-                        let loc = unsafe { NSEvent::mouseLocation() };
+                        let loc = NSEvent::mouseLocation();
                         // AppKit mouse location -> global display points (top-left origin).
                         let gx = loc.x;
                         let gy = self.main_top - loc.y;
@@ -171,55 +171,78 @@ impl MacHud {
                     state.version += 1;
                     dirty = true;
                 }
-                let render = if dirty && !state.shapes.is_empty() {
-                    Some(render_overlay(&state.shapes, &self.frame, self.main_top))
-                } else {
-                    None
-                };
-                (render, clear && state.shapes.is_empty())
+                let visible = !state.shapes.is_empty();
+                let mut renders: Vec<(usize, Vec<u8>, u32, u32)> = Vec::new();
+                if dirty && visible {
+                    for (index, screen) in self.overlay_screens.iter().enumerate() {
+                        if shapes_intersect_screen(&state.shapes, &screen.frame, self.main_top) {
+                            let (rgba, w, h) =
+                                render_overlay(&state.shapes, &screen.frame, self.main_top);
+                            renders.push((index, rgba, w, h));
+                        }
+                    }
+                }
+                (renders, visible)
             };
             if let Ok(state) = overlay.lock() {
                 last_version = state.version;
             }
 
-            unsafe {
-                if let Some((rgba, w, h)) = render {
-                    let png = crate::png_util::encode_png(&rgba, w, h).ok();
-                    let mut applied = false;
-                    if let Some(png) = png {
+            for screen in &self.overlay_screens {
+                unsafe {
+                    screen.panel.orderOut(None);
+                }
+            }
+            for (index, rgba, w, h) in renders {
+                let Some(screen) = self.overlay_screens.get(index) else {
+                    continue;
+                };
+                if let Ok(png) = crate::png_util::encode_png(&rgba, w, h) {
+                    unsafe {
                         let data = NSData::initWithBytes_length(
                             NSData::alloc(),
                             png.as_ptr() as *const std::ffi::c_void,
                             png.len(),
                         );
                         if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
-                            self.overlay_view.setImage(Some(&image));
-                            self.overlay_panel.orderFrontRegardless();
-                            applied = true;
+                            screen.view.setImage(Some(&image));
+                            screen.panel.orderFrontRegardless();
                         }
-                    }
-                    if !applied {
-                        self.overlay_panel.orderOut(None);
-                    }
-                } else if clear_now {
-                    self.overlay_panel.orderOut(None);
-                }
-                if let Ok(state) = overlay.lock() {
-                    if state.shapes.is_empty() {
-                        self.overlay_panel.orderOut(None);
                     }
                 }
             }
+            let _ = visible;
 
+            // Idle cheaply: wake ~1x/s when nothing is drawn, 20x/s while shapes
+            // are on screen (auto-clear / hover-to-clear need the finer tick).
+            let has_shapes = overlay
+                .lock()
+                .map(|state| !state.shapes.is_empty())
+                .unwrap_or(false);
+            let interval = if has_shapes { 0.05 } else { 1.0 };
             let run_loop = NSRunLoop::currentRunLoop();
-            let until = NSDate::dateWithTimeIntervalSinceNow(0.05);
+            let until = NSDate::dateWithTimeIntervalSinceNow(interval);
             run_loop.runUntilDate(&until);
         }
         unsafe {
-            self.panel.orderOut(None);
-            self.overlay_panel.orderOut(None);
+            self.status_bar.removeStatusItem(&self.status_item);
+            for screen in &self.overlay_screens {
+                screen.panel.orderOut(None);
+            }
         }
     }
+}
+
+/// True when any shape's bounding box overlaps the screen (NSRect in AppKit coords).
+fn shapes_intersect_screen(shapes: &[OverlayShape], frame: &NSRect, main_top: f64) -> bool {
+    let sx0 = frame.origin.x;
+    let sy0 = main_top - (frame.origin.y + frame.size.height);
+    let sx1 = sx0 + frame.size.width;
+    let sy1 = sy0 + frame.size.height;
+    shapes.iter().any(|shape| {
+        let (bx, by, bw, bh) = shape.bounds();
+        bx + bw >= sx0 && bx <= sx1 && by + bh >= sy0 && by <= sy1
+    })
 }
 
 fn render_overlay(shapes: &[OverlayShape], frame: &NSRect, main_top: f64) -> (Vec<u8>, u32, u32) {

@@ -11,13 +11,35 @@ listener, no telemetry, no UI app beyond a tiny status HUD.
 ## Install & wire into rust-chatbot
 
 ```sh
-cargo build --release
-# Install atomically (new inode): overwriting a *running* ad-hoc-signed binary in place
-# leaves macOS rejecting the path with SIGKILL "Code Signature Invalid".
-cp target/release/skydrive ~/.local/bin/skydrive.new && mv ~/.local/bin/skydrive.new ~/.local/bin/skydrive
-~/.local/bin/skydrive mcp --print-config     # ready-to-paste mcpServers entry
+scripts/setup-local-signing-cert.sh   # once per machine; reuses rust-chatbot-launcher's cert
+scripts/install.sh                    # cargo build --release + atomic install + sign + restart
+~/.local/bin/skydrive mcp --print-config   # ready-to-paste mcpServers entry
 python3 /path/to/rust-chatbot/scripts/setup-mcp.py  # fans out to .mcp.json, Codex and Agy sidecars
 ```
+
+### macOS signing (keeps System Settings grants)
+
+macOS TCC grants (Screen Recording, Accessibility) are tied to the binary's code
+signature and identifier. The default linker ad-hoc signature changes its identifier
+(`skydrive-<hash>`) on every build, so every rebuild revokes the grants.
+
+`scripts/install.sh` instead signs with the same persistent self-signed local
+certificate rust-chatbot-launcher uses — identity `Rust Chatbot Local Signing`
+(override with `RUST_CHATBOT_CODESIGN_IDENTITY`), identifier
+`com.rustchatbot.skydrive` — so the designated requirement is stable across rebuilds:
+
+```
+designated => identifier "com.rustchatbot.skydrive" and certificate leaf = H"06d3ab..."
+```
+
+`scripts/setup-local-signing-cert.sh` delegates to the setup script named by
+`RUST_CHATBOT_LAUNCHER_SETUP_SCRIPT` when that file exists (creating the cert in the
+login keychain if missing). Switching a machine from
+ad-hoc to the certificate changes the designated requirement once: grant Screen
+Recording / Accessibility again after the first signed install; later rebuilds keep
+them. The installer replaces the binary atomically (`mv` of a new inode) because
+overwriting a running signed binary in place makes macOS kill that path with
+`Code Signature Invalid`.
 
 `~/.rust-chatbot/.mcp.json` gets one top-level entry:
 
@@ -60,17 +82,24 @@ with `KeepAlive`/`Restart=always`.
   most recent observe, or an ROI inside the image. One resolver, one unit space.
 * **Refs are checked.** Before dispatching a ref action the daemon re-reads the element
   and refuses with `element_changed` if its role/bounds moved.
-* **Bounded & cancellable.** A batch (`update`) is ≤ 12 steps and ≤ 25 s; steps past the
-  bound get a typed `timeout`. A failed step does not abort the batch unless
+* **Bounded & cancellable.** A batch (`update`) is ≤ 12 steps and ≤ 25 s, and each step
+  is bounded to ≤ 2 s (typing delays are shortened to fit, `hold` is capped; a step that
+  still overruns reports typed `timeout`). A failed step does not abort the batch unless
   `stop_on_error: true`. `session_stop` cuts an in-flight batch immediately (remaining
   steps report `cancelled by session_stop`) and releases held keys/buttons.
 * **Observation formats.** `format: "png"` (default) or `"jpeg"`; `max_size` downscales
   and reports `source_width/height`; `roi` returns exactly the ROI with `roi_origin`.
-* **Annotations.** `overlay_annotate` draws click-through shapes on the primary display
-  (circle / box / arrow; coordinates in primary-monitor screenshot pixels, or
-  `"space":"norm"`); `auto_clear_ms` and `hover_to_clear` clear them; `shapes: []` clears.
+* **Annotations.** `overlay_annotate` draws click-through shapes (circle / box / arrow)
+  on every display that a shape touches — one transparent overlay window per screen;
+  coordinates are screenshot pixels of the target monitor (`monitor_id`, default primary)
+  or `"space":"norm"`; `auto_clear_ms` and `hover_to_clear` clear them; `shapes: []` clears.
 * **Logging.** `runtime.log = "off" | "stderr" | "file:<path>"` (`SKYDRIVE_LOG` and
   `daemon start --log <spec>` override); stdout stays JSON-RPC-only for `mcp`.
+* **HUD.** macOS menu-bar status item (template `eye` symbol, tooltip + dropdown show the
+  last action); idle CPU stays low because the main-thread pump wakes ~1×/s when nothing
+  is drawn and 20×/s only while annotation shapes are visible.
+* **Replay pacing.** `replay --speed N` paces the text table by recorded timestamps
+  (never re-executes input).
 * **Recording never blocks.** Bounded queue, background writer; dropped frames are
   counted (`dropped`) instead of stalling an action. Typed text is redacted to
   `{text_len}` unless `record.include_text = true`. Replay never injects input.
@@ -101,9 +130,9 @@ itself (the daemon), not to the terminal.
 
 ```toml
 [ui]
-hud = true                 # false = never create the overlay
-hud_style = "pill"         # "pill" | "off"
-hud_anchor = "top-right"
+hud = true                 # false = never create the HUD/overlay
+hud_style = "menu"         # "menu" (macOS menu-bar status item) | "off"
+hud_anchor = "top-right"   # unused by the menu-bar HUD; kept for config symmetry
 [capture]
 exclude_self = true
 exclude_apps = []          # bundle ids to black out in captures
@@ -127,21 +156,32 @@ cargo test --release     # unit + 32 socket/MCP/recording/replay integration tes
 
 The integration suite spawns the real binary with an isolated `SKYDRIVE_HOME` and the
 fake backend: daemon lifecycle, observe/act batches, JPEG/PNG observation, ref drift,
-held inputs, `session_stop` batch cancellation, overlay shape parsing, event ring,
-recording/replay (including unclean recordings, redaction, unwritable-dir degraded),
-log file output, MCP stdio handshake with image content, `kill -9` recovery,
-`no_display`, `capture_denied` and doctor permission hints.
+held inputs, per-step timeout, `session_stop` batch cancellation, overlay shape parsing
+and monitor targeting, event ring, recording/replay (including unclean recordings,
+redaction, unwritable-dir degraded, `--speed` pacing), log file output, MCP stdio
+handshake with image content, `kill -9` recovery, `no_display`, `capture_denied` and
+doctor permission hints + measured CPU/RSS.
+
+## Measured (macOS 27, M2, real backend, HUD on)
+
+`skydrive doctor --json` → `measured`:
+
+| Metric | Value |
+|---|---|
+| idle CPU (500 ms sample) | 0.01–0.22 % (0.0 % with `hud = false`) |
+| peak RSS | 42.5 MB with HUD, 12 MB with `hud = false` |
+| binary size (release, stripped) | ~3.1 MB |
+| capture / observe latency | reported by `doctor.measured.capture_ms` once Screen Recording is granted |
 
 ## Known limitations (v0.1.0)
 
 * Linux AT-SPI semantics are not implemented (observe returns `accessibility_denied` for
   the element table; capture and XTest input work).
 * Wayland capture via the ScreenCast portal is not implemented — a Wayland session
-  without X11 reports `no_display`.
-* Overlay shapes are drawn on the primary display only.
+  without X11 reports `no_display` (and `act` returns typed `input_unavailable`).
 * Live macOS capture/AX semantics require Screen Recording + Accessibility granted to the
-  `skydrive` binary; `skydrive doctor --json` prints the exact remediation hints. The
-  daemon runs degraded (never exits) until then.
-* The macOS HUD is a small click-through status pill created on the process main thread
-  (verified visible live: `hud_visible: true`); if creation fails the daemon reports
-  `hud:<reason>` in `degraded` and keeps running.
+  signed `skydrive` binary; `skydrive doctor --json` prints the exact remediation hints.
+  The daemon runs degraded (never exits) until then.
+* The macOS HUD is a menu-bar status item created on the process main thread (verified
+  live: `hud_visible: true`); if creation fails the daemon reports `hud:<reason>` in
+  `degraded` and keeps running.

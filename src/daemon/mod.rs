@@ -30,6 +30,7 @@ use crate::ring::Ring;
 
 const RING_CAPACITY: usize = 512;
 const BATCH_DEADLINE: Duration = Duration::from_secs(25);
+const STEP_BOUND: Duration = Duration::from_secs(2);
 const HOLD_MAX_MS: u64 = 2000;
 const VERIFY_WINDOW: Duration = Duration::from_millis(300);
 const VERIFY_POLL: Duration = Duration::from_millis(30);
@@ -309,7 +310,7 @@ impl Daemon {
     fn doctor(&self) -> Value {
         let displays = self.backend.displays().unwrap_or_default();
         let perms = self.backend.permissions();
-        let mut measured = json!({});
+        let mut measured = serde_json::Map::new();
         if perms.screen_recording && !displays.is_empty() {
             let excludes = if self.cfg.capture.exclude_self {
                 self.backend.hud_windows()
@@ -318,29 +319,45 @@ impl Daemon {
             };
             let start = Instant::now();
             if let Ok(frame) = self.backend.capture(&displays[0], &excludes) {
-                measured = json!({
-                    "capture_ms": start.elapsed().as_secs_f64() * 1000.0,
-                    "capture_width": frame.width,
-                    "capture_height": frame.height,
-                });
+                measured.insert(
+                    "capture_ms".into(),
+                    json!((start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+                );
+                measured.insert("capture_width".into(), json!(frame.width));
+                measured.insert("capture_height".into(), json!(frame.height));
             }
         }
-        let permissions = self.backend.permissions();
+        let sample_ms = 500u64;
+        let (cpu_percent, peak_mb) = crate::sysinfo::measure(sample_ms);
+        if let Some(cpu) = cpu_percent {
+            measured.insert(
+                "daemon_cpu_percent".into(),
+                json!((cpu * 100.0).round() / 100.0),
+            );
+            measured.insert("cpu_sample_ms".into(), json!(sample_ms));
+        }
+        if let Some(peak) = peak_mb {
+            measured.insert(
+                "daemon_rss_peak_mb".into(),
+                json!((peak * 100.0).round() / 100.0),
+            );
+        }
+
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "skydrive".to_string());
         let mut hints: Vec<String> = Vec::new();
-        if !permissions.screen_recording {
+        if !perms.screen_recording {
             hints.push(format!(
                 "Grant Screen Recording to {exe} in System Settings > Privacy & Security > Screen & System Audio Recording (macOS 26/27: System & App Protection Override)."
             ));
         }
-        if !permissions.accessibility && self.backend.name() == "macos" {
+        if !perms.accessibility && self.backend.name() == "macos" {
             hints.push(format!(
                 "Grant Accessibility to {exe} in System Settings > Privacy & Security > Accessibility."
             ));
         }
-        let permissions = self.backend.permissions();
+
         json!({
             "version": VERSION,
             "backend": self.backend.name(),
@@ -648,7 +665,15 @@ impl Daemon {
                 });
                 continue;
             }
+            let step_start = Instant::now();
             let outcome = self.exec_step(action, &display, args.verify);
+            let outcome = match outcome {
+                Ok(_) if step_start.elapsed() > STEP_BOUND => Err(ApiError::new(
+                    ErrorCode::Timeout,
+                    format!("step exceeded the {} ms bound", STEP_BOUND.as_millis()),
+                )),
+                other => other,
+            };
             match outcome {
                 Ok(landed) => results.push(StepResult {
                     step: index,
@@ -792,8 +817,8 @@ impl Daemon {
         }
 
         let kind = action.kind();
-        let mut target_desc: String;
-        let mut record_detail: Value;
+        let target_desc: String;
+        let record_detail: Value;
 
         let outcome: Result<Option<bool>, ApiError> = match action {
             Action::Move { target } => {
@@ -894,7 +919,11 @@ impl Daemon {
                 Ok(None)
             }
             Action::Type { text, delay_ms } => {
-                let delay = delay_ms.unwrap_or(self.cfg.input.type_delay_ms);
+                let chars = text.chars().count().max(1) as u64;
+                let requested = delay_ms.unwrap_or(self.cfg.input.type_delay_ms);
+                // Keep typing inside the per-step bound (STEP_BOUND) by shortening the delay.
+                let max_delay = STEP_BOUND.as_millis() as u64 / chars;
+                let delay = requested.min(max_delay);
                 target_desc = format!("type {} chars", text.chars().count());
                 record_detail = redacted_type_detail(kind, text, self.cfg.record.include_text);
                 let roi = Self::full_roi(display);
@@ -1026,9 +1055,15 @@ impl Daemon {
 
     fn overlay_annotate(&mut self, args: OverlayArgs) -> Reply {
         let displays = self.backend.displays().unwrap_or_default();
-        let display = displays
-            .iter()
-            .find(|d| d.primary)
+        let display = args
+            .monitor_id
+            .as_deref()
+            .and_then(|wanted| {
+                displays
+                    .iter()
+                    .find(|d| d.monitor_id == wanted || d.display_id == wanted)
+            })
+            .or_else(|| displays.iter().find(|d| d.primary))
             .or_else(|| displays.first())
             .cloned();
         let (mut shapes, mut skipped) = (Vec::new(), 0usize);
@@ -1048,6 +1083,7 @@ impl Daemon {
         );
         self.revision += 1;
         Reply::ok(json!({
+            "monitor_id": display.as_ref().map(|d| d.monitor_id.clone()),
             "shapes": count,
             "skipped": skipped,
             "hover_to_clear": hover_to_clear,

@@ -1,4 +1,5 @@
 // 0BSD — see LICENSE.
+#![allow(deprecated, unused_unsafe)]
 //! macOS backend: ScreenCaptureKit capture, CGEvent input, AXUIElement semantics.
 
 use std::collections::HashMap;

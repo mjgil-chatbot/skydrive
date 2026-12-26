@@ -362,7 +362,7 @@ In-memory ring of the last **512** `SessionFact`s (JSONL), exposed via
 ```toml
 [ui]
 hud = true                 # false = never create the overlay
-hud_style = "pill"         # "pill" | "off"
+hud_style = "menu"         # "menu" | "off"
 hud_anchor = "top-right"
 
 [capture]

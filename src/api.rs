@@ -339,6 +339,8 @@ pub struct SessionStopArgs {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct OverlayArgs {
     #[serde(default)]
+    pub monitor_id: Option<String>,
+    #[serde(default)]
     pub shapes: Vec<Value>,
     #[serde(default)]
     pub hover_to_clear: Option<bool>,

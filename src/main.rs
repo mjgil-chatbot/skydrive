@@ -91,6 +91,7 @@ enum Commands {
         recording: String,
         #[arg(long)]
         json: bool,
+        /// Pace the text table by the recorded timestamps (1.0 = real time, 2.0 = twice as fast)
         #[arg(long)]
         speed: Option<f64>,
         #[arg(long, default_value = "on-change")]
@@ -452,7 +453,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     serde_json::to_string_pretty(&replay::render_json(&loaded, mode))?
                 );
             } else {
-                print!("{}", replay::render_table(&loaded));
+                let stdout = std::io::stdout();
+                let mut lock = stdout.lock();
+                replay::render_table_paced(&loaded, options.speed, &mut lock)?;
             }
             Ok(0)
         }

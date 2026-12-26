@@ -42,7 +42,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             hud: true,
-            hud_style: "pill".into(),
+            hud_style: "menu".into(),
             hud_anchor: "top-right".into(),
         }
     }
@@ -160,7 +160,7 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert!(c.ui.hud);
-        assert_eq!(c.ui.hud_style, "pill");
+        assert_eq!(c.ui.hud_style, "menu");
         assert_eq!(c.ui.hud_anchor, "top-right");
         assert!(c.capture.exclude_self);
         assert!(c.capture.exclude_apps.is_empty());

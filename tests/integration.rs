@@ -909,3 +909,95 @@ fn doctor_has_no_capture_hint_when_permitted() {
     assert_eq!(v["permissions"]["screen_recording"], json!(true));
     assert_eq!(v["hints"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn step_exceeding_two_second_bound_reports_timeout_and_keeps_going() {
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_SLOW_MS", "2300");
+    h.start_daemon();
+    let reply = h.run_json(&[
+        "act",
+        r#"{"action":{"click":{"target":{"x":100,"y":100}}},"verify":false}"#,
+    ]);
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["landed"], json!(false));
+    assert_eq!(reply["results"][0]["error"]["code"], json!("timeout"));
+    let status = h.run_json(&["daemon", "status"]);
+    assert_eq!(status["running"], json!(true));
+}
+
+#[test]
+fn overlay_annotate_accepts_a_target_monitor() {
+    let h = Harness::new();
+    h.start_daemon();
+    let reply = send_raw(
+        &h,
+        "overlay_annotate",
+        json!({"monitor_id": "fake-0", "shapes": [{"circle": {"x": 0.5, "y": 0.5, "r": 0.1, "space": "norm"}}]}),
+    );
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["monitor_id"], json!("fake-0"));
+    assert_eq!(reply["shapes"], json!(1));
+    assert_eq!(reply["skipped"], json!(0));
+    // An unknown monitor id falls back to the primary display but is still accepted.
+    let fallback = send_raw(
+        &h,
+        "overlay_annotate",
+        json!({"monitor_id": "nope", "shapes": []}),
+    );
+    assert_eq!(fallback["ok"], json!(true));
+    assert_eq!(fallback["monitor_id"], json!("fake-0"));
+}
+
+#[test]
+fn replay_speed_paces_text_output_without_re_executing() {
+    let h = Harness::new();
+    let rec_dir = h.path("data/recordings/20260101T000000Z-paced");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    std::fs::write(
+        rec_dir.join("events.jsonl"),
+        concat!(
+            "{\"seq\":1,\"ts\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"observe\",\"observation_id\":\"obs-1\"}\n",
+            "{\"seq\":2,\"ts\":\"2026-01-01T00:00:00.200Z\",\"kind\":\"act\",\"target\":\"click\",\"landed\":true}\n",
+            "{\"seq\":3,\"ts\":\"2026-01-01T00:00:00.400Z\",\"kind\":\"act_result\",\"target\":\"click\",\"landed\":true}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(rec_dir.join("meta.json"), "{\"unclean\":false}").unwrap();
+
+    let start = std::time::Instant::now();
+    let out = h.run(&["replay", rec_dir.to_str().unwrap(), "--speed", "1000"]);
+    let elapsed = start.elapsed();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("act_result"), "stdout: {text}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "paced too slow: {elapsed:?}"
+    );
+
+    // A speed of 0/negative disables pacing rather than failing.
+    let out = h.run(&["replay", rec_dir.to_str().unwrap(), "--speed", "0"]);
+    assert!(out.status.success());
+}
+
+#[test]
+fn doctor_publishes_measured_cpu_and_memory() {
+    let h = Harness::new();
+    h.start_daemon();
+    let v = h.run_json(&["doctor", "--json"]);
+    assert_eq!(v["ok"], json!(true));
+    let measured = &v["measured"];
+    assert!(
+        measured["daemon_rss_peak_mb"].as_f64().unwrap() > 0.0,
+        "measured: {measured}"
+    );
+    assert!(
+        measured["daemon_cpu_percent"].as_f64().is_some(),
+        "measured: {measured}"
+    );
+    assert!(
+        measured["capture_ms"].as_f64().is_some(),
+        "measured: {measured}"
+    );
+    assert_eq!(measured["cpu_sample_ms"], json!(500));
+}
