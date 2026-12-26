@@ -10,6 +10,7 @@ use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
+use super::linux_atspi::Atspi;
 use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
 use crate::api::{ApiError, Button, Capabilities, ErrorCode};
 use crate::keys::{Chord, Modifier};
@@ -23,6 +24,7 @@ const MOTION_NOTIFY: u8 = 6;
 pub struct LinuxBackend {
     conn: Mutex<Option<RustConnection>>,
     keymap: Mutex<Option<Keymap>>,
+    atspi: Mutex<Option<Atspi>>,
 }
 
 #[derive(Clone)]
@@ -51,6 +53,7 @@ impl LinuxBackend {
         Self {
             conn: Mutex::new(conn),
             keymap: Mutex::new(None),
+            atspi: Mutex::new(None),
         }
     }
 
@@ -66,6 +69,19 @@ impl LinuxBackend {
             )
         })?;
         f(conn)
+    }
+
+    /// Lazily connect to the AT-SPI accessibility bus.
+    fn with_atspi<T>(&self, f: impl FnOnce(&Atspi) -> T) -> Option<T> {
+        let mut guard = self.atspi.lock().unwrap();
+        if guard.is_none() {
+            *guard = Atspi::connect();
+        }
+        guard.as_ref().map(f)
+    }
+
+    fn atspi_available(&self) -> bool {
+        self.with_atspi(|_| ()).is_some()
     }
 
     fn keymap_for(&self, conn: &RustConnection) -> Result<Keymap, ApiError> {
@@ -173,7 +189,7 @@ impl Backend for LinuxBackend {
         Capabilities {
             capture: has_display,
             input: has_display,
-            semantics: false,
+            semantics: self.atspi_available(),
             wayland: std::env::var("WAYLAND_DISPLAY").is_ok() && !has_display,
         }
     }
@@ -182,7 +198,7 @@ impl Backend for LinuxBackend {
         let has_display = self.conn.lock().unwrap().is_some();
         Permissions {
             screen_recording: has_display,
-            accessibility: false,
+            accessibility: self.atspi_available(),
         }
     }
 
@@ -262,14 +278,18 @@ impl Backend for LinuxBackend {
     }
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {
-        Err(ApiError::new(
-            ErrorCode::AccessibilityDenied,
-            "AT-SPI semantics are not implemented on Linux",
-        ))
+        self.with_atspi(|atspi| atspi.active_window_elements())
+            .unwrap_or_else(|| {
+                Err(ApiError::new(
+                    ErrorCode::AccessibilityDenied,
+                    "AT-SPI accessibility bus unavailable (is at-spi2-core running?)",
+                ))
+            })
     }
 
-    fn recheck_element(&self, _handle: u64) -> Option<RawElement> {
-        None
+    fn recheck_element(&self, handle: u64) -> Option<RawElement> {
+        self.with_atspi(|atspi| atspi.recheck_element(handle))
+            .flatten()
     }
 
     fn pointer_position(&self) -> Option<(f64, f64)> {
@@ -423,17 +443,23 @@ impl Backend for LinuxBackend {
         Ok(())
     }
 
-    fn press_element(&self, _handle: u64) -> Result<(), ApiError> {
-        Err(ApiError::new(
-            ErrorCode::AccessibilityDenied,
-            "AT-SPI semantics are not implemented on Linux",
-        ))
+    fn press_element(&self, handle: u64) -> Result<(), ApiError> {
+        self.with_atspi(|atspi| atspi.press_element(handle))
+            .unwrap_or_else(|| {
+                Err(ApiError::new(
+                    ErrorCode::AccessibilityDenied,
+                    "AT-SPI accessibility bus unavailable (is at-spi2-core running?)",
+                ))
+            })
     }
 
-    fn focus_element(&self, _handle: u64) -> Result<(), ApiError> {
-        Err(ApiError::new(
-            ErrorCode::AccessibilityDenied,
-            "AT-SPI semantics are not implemented on Linux",
-        ))
+    fn focus_element(&self, handle: u64) -> Result<(), ApiError> {
+        self.with_atspi(|atspi| atspi.focus_element(handle))
+            .unwrap_or_else(|| {
+                Err(ApiError::new(
+                    ErrorCode::AccessibilityDenied,
+                    "AT-SPI accessibility bus unavailable (is at-spi2-core running?)",
+                ))
+            })
     }
 }

@@ -144,7 +144,7 @@ with `KeepAlive`/`Restart=always`.
 | Platform | Capture | Input | Semantics (elements) |
 |---|---|---|---|
 | macOS 14+ | ScreenCaptureKit (`SCScreenshotManager`, HUD/self excluded) | CGEvent (mouse, keyboard, unicode typing), AX `press`/`focus` | AXUIElement walk of the focused window |
-| Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | not implemented yet (`accessibility_denied`) |
+| Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree, `press`/`focus`; compile-checked for `x86_64-unknown-linux-gnu`, not runtime-tested) |
 | Linux Wayland (no X11) | — | — | `no_display` |
 | Test / CI | `SKYDRIVE_BACKEND=fake` deterministic backend | recorded to `SKYDRIVE_FAKE_LOG` | fixture JSON |
 
@@ -215,8 +215,10 @@ already-focused empty field correctly reported `landed: false` (no pixel change)
 
 ## Known limitations (v0.1.0)
 
-* Linux AT-SPI semantics are not implemented (observe returns `accessibility_denied` for
-  the element table; capture and XTest input work).
+* Linux AT-SPI works over D-Bus (`org.a11y.Bus` → AT-SPI2 registry → focused window
+  tree, `press`=`Action.DoAction`, `focus`=`Component.GrabFocus`) but has only been
+  compile-checked for `x86_64-unknown-linux-gnu`; run it on a real X11 desktop with
+  `at-spi2-core` to confirm behavior (it needs the `zbus` dependency, Linux-only).
 * Wayland capture via the ScreenCast portal is not implemented — a Wayland session
   without X11 reports `no_display` (and `act` returns typed `input_unavailable`).
 * Capture latency (~67–117 ms at 2940×1912) and peak RSS during capture (~121 MB) exceed
