@@ -418,7 +418,9 @@ async fn handle_connection(
             }
             Err(e) => Reply::err(ApiError::bad_request(format!("bad request JSON: {e}"))),
         };
-        let mut out = serde_json::to_string(&reply.to_value()).unwrap_or_default();
+        // Serialize the reply envelope directly (avoids cloning a ~3 MB base64 image
+        // string into an intermediate serde_json::Value).
+        let mut out = serde_json::to_string(&reply).unwrap_or_default();
         out.push('\n');
         write_half.write_all(out.as_bytes()).await?;
         write_half.flush().await?;

@@ -125,6 +125,15 @@ impl Reply {
         }
     }
 
+    /// Build an ok reply from an already-owned JSON object map (no value clone).
+    pub fn ok_map(mut map: Map<String, Value>) -> Self {
+        map.insert("ok".into(), Value::Bool(true));
+        Self {
+            ok: true,
+            body: map,
+        }
+    }
+
     pub fn err(error: ApiError) -> Self {
         let mut body = Map::new();
         body.insert("error".into(), serde_json::to_value(&error).unwrap());
@@ -450,4 +459,30 @@ pub struct DisplayOut {
     pub origin_x: f64,
     pub origin_y: f64,
     pub primary: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ok_map_marks_ok_and_keeps_fields() {
+        let mut map = Map::new();
+        map.insert("monitor_id".into(), Value::String("m1".into()));
+        let reply = Reply::ok_map(map);
+        assert!(reply.ok);
+        assert_eq!(reply.get("monitor_id"), Some(&Value::String("m1".into())));
+        let value = reply.to_value();
+        assert_eq!(value["ok"], Value::Bool(true));
+        assert_eq!(value["monitor_id"], Value::String("m1".into()));
+    }
+
+    #[test]
+    fn error_reply_has_error_object_and_ok_false() {
+        let reply = Reply::err(ApiError::bad_request("nope"));
+        assert!(!reply.ok);
+        let value = reply.to_value();
+        assert_eq!(value["ok"], Value::Bool(false));
+        assert_eq!(value["error"]["code"], Value::String("bad_request".into()));
+    }
 }

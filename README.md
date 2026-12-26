@@ -147,7 +147,7 @@ with `KeepAlive`/`Restart=always`.
 
 | Platform | Capture | Input | Semantics (elements) |
 |---|---|---|---|
-| macOS 14+ | ScreenCaptureKit (`SCScreenshotManager`, HUD/self excluded) | CGEvent (mouse, keyboard, unicode typing), AX `press`/`focus` | AXUIElement walk of the focused window |
+| macOS 14+ | ScreenCaptureKit sample buffer (`SCScreenshotManager` → `CVPixelBuffer` BGRA, single frame copy, HUD/self excluded) | CGEvent (mouse, keyboard, unicode typing), AX `press`/`focus` | AXUIElement walk of the focused window |
 | Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree, `press`/`focus`; compile-checked for `x86_64-unknown-linux-gnu`, not runtime-tested) |
 | Linux Wayland (no X11) | — | — | `no_display` |
 | Test / CI | `SKYDRIVE_BACKEND=fake` deterministic backend | recorded to `SKYDRIVE_FAKE_LOG` | fixture JSON |
@@ -216,16 +216,21 @@ the focused element; clicking into an already-focused empty field correctly repo
 
 | Metric | Value |
 |---|---|
-| capture (2940×1912, ScreenCaptureKit) | 60–117 ms (spec target ≤30 ms at 1080p; retina 5.6 MP) |
+| capture (2940×1912, ScreenCaptureKit sample buffer) | 51–110 ms (spec target ≤30 ms at 1080p; retina 5.6 MP) |
+| PNG encode + base64 | 15–18 ms |
+| observe round-trip (daemon-side, capture + PNG + base64) | 65–128 ms (`doctor.measured.observe_ms`) |
 | idle CPU (500 ms sample) | 0.01–0.35 % (0.0 % with `hud = false`) |
-| peak RSS | ~107–121 MB while capturing (22.5 MB RGBA/CFData frame copies), ~42 MB idle with HUD, 12 MB with `hud = false` |
+| peak RSS | ~93–102 MB while capturing (one 22.5 MB RGBA frame + ScreenCaptureKit's pixel buffer), ~42 MB idle with HUD, 12 MB with `hud = false` |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-1. **Capture latency / peak RSS** — 60–117 ms at 2940×1912 and ~107–121 MB peak vs the
-   §19 nominal budgets (30 ms @1080p, 60 MB). Next step: a streaming `SCStream` path with
-   a reused buffer pool (started on demand / stopped after idle so idle CPU stays ~0).
+1. **Capture latency / peak RSS** — 51–110 ms capture (65–128 ms observe round-trip) and
+   ~93–102 MB peak vs the §19 nominal budgets (30 ms @1080p, 60 MB). One-copy sample-buffer
+   capture is in place (`SCScreenshotManager` → BGRA `CVPixelBuffer` copied once into the
+   RGBA frame, JSON reply serialized without intermediate clones). Next step: a streaming
+   `SCStream` delegate with a reused buffer pool, started on demand and stopped after a
+   short idle window so idle CPU stays ~0.
 2. **Linux AT-SPI runtime validation** — implemented over D-Bus and compile-checked for
    `x86_64-unknown-linux-gnu`; needs a run on a real X11 desktop with `at-spi2-core`.
 3. **Wayland ScreenCast-portal capture** — `org.freedesktop.portals.ScreenCast` + PipeWire
@@ -235,8 +240,6 @@ the focused element; clicking into an already-focused empty field correctly repo
    `monitor_id` targeting are implemented; needs 2+ displays to verify.
 5. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
    when desired (no public GitHub activity without explicit consent).
-6. **`observe` round-trip latency in `doctor.measured`** — publish capture+encode+encode
-   timing once streaming capture lands.
 
 ## Known limitations (v0.1.0)
 
@@ -246,10 +249,10 @@ the focused element; clicking into an already-focused empty field correctly repo
   `at-spi2-core` to confirm behavior (it needs the `zbus` dependency, Linux-only).
 * Wayland capture via the ScreenCast portal is not implemented — a Wayland session
   without X11 reports `no_display` (and `act` returns typed `input_unavailable`).
-* Capture latency (~67–117 ms at 2940×1912) and peak RSS during capture (~121 MB) exceed
-  the nominal §19 budgets (30 ms at 1080p, 60 MB): the ScreenCaptureKit round-trip and
-  per-frame RGBA/PNG buffers dominate. A streaming `SCStream` capture path is the
-  remaining optimization.
+* Capture latency (51–110 ms at 2940×1912) and peak RSS during capture (~93–103 MB) still
+  exceed the nominal §19 budgets (30 ms at 1080p, 60 MB): the per-call
+  `SCScreenshotManager` round-trip and ScreenCaptureKit's internal pixel buffer dominate.
+  A streaming `SCStream` capture path with reused buffers is the remaining optimization.
 * `focused` prefers an element's own `AXFocused` flag and otherwise appends the system
   `AXFocusedUIElement` as an extra element when it falls outside the bounded walk; it is
   `null` only when the app exposes no focused UI element at all.

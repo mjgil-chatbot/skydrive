@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use crate::api::*;
 use crate::config::Config;
 use crate::coords::{
-    MAX_STEPS, crop_rgba, downscale_rgba, global_points_to_px, hash_bytes, px_to_global_points,
-    resolve_coord, validate_roi,
+    MAX_STEPS, crop_rgba, global_points_to_px, hash_bytes, px_to_global_points, resolve_coord,
+    validate_roi,
 };
 use crate::daemon::hud::{Hud, HudServer};
 use crate::keys::{Chord, parse_chord};
@@ -381,6 +381,20 @@ impl Daemon {
                 );
                 measured.insert("capture_width".into(), json!(frame.width));
                 measured.insert("capture_height".into(), json!(frame.height));
+                // Full observe pipeline without IPC: capture + PNG/JPEG encode + base64.
+                let encode_start = Instant::now();
+                let encoded = encode_png(&frame.rgba, frame.width, frame.height);
+                if let Ok(bytes) = encoded {
+                    let _b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    measured.insert(
+                        "encode_ms".into(),
+                        json!((encode_start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+                    );
+                    measured.insert(
+                        "observe_ms".into(),
+                        json!((start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+                    );
+                }
             }
         }
         let sample_ms = 500u64;
@@ -425,6 +439,7 @@ impl Daemon {
 
     fn handle_observe(&mut self, args: ObserveArgs) -> Reply {
         match self.observe(&args) {
+            Ok(Value::Object(map)) => Reply::ok_map(map),
             Ok(value) => Reply::ok(value),
             Err(e) => Reply::err(e),
         }
