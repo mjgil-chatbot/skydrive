@@ -166,11 +166,10 @@ pub fn run_foreground() -> anyhow::Result<()> {
         let _ = fs::remove_file(&sock_path);
     }
     let cfg = crate::config::Config::load().unwrap_or_default();
-    let daemon = Arc::new(Mutex::new(Daemon::new(cfg)));
-    {
-        let mut guard = daemon.lock().unwrap();
-        guard.socket_path = sock_path.display().to_string();
-    }
+    let (mut daemon_value, hud_server) = Daemon::new(cfg);
+    daemon_value.socket_path = sock_path.display().to_string();
+    let hud_text = daemon_value.hud.text_slot();
+    let daemon = Arc::new(Mutex::new(daemon_value));
     let _ = fs::write(paths::pid_path(), format!("{}\n", std::process::id()));
 
     // Crash recovery: any recording left without meta.json/ended_at is unclean.
@@ -178,10 +177,49 @@ pub fn run_foreground() -> anyhow::Result<()> {
 
     let shutdown = Arc::new(Notify::new());
 
-    let result: anyhow::Result<()> = tokio::runtime::Builder::new_multi_thread()
+    // The overlay (if any) lives on the main thread; pump it here while the worker
+    // runs the socket loop.
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let worker = {
+        let daemon = daemon.clone();
+        let shutdown = shutdown.clone();
+        let stop_flag = stop_flag.clone();
+        let worker_sock = sock_path.clone();
+        std::thread::Builder::new()
+            .name("skydrive-daemon".into())
+            .spawn(move || -> anyhow::Result<()> {
+                let result = run_socket_loop(daemon, worker_sock, shutdown);
+                stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                result
+            })?
+    };
+
+    crate::daemon::hud::wait_with_hud(hud_server, hud_text, stop_flag);
+    let result = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("daemon worker thread panicked"))?;
+
+    // Clean shutdown path (only reached through stop --final).
+    {
+        let mut guard = daemon.lock().unwrap();
+        guard.finalize();
+    }
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_file(paths::pid_path());
+    let _ = fs::remove_file(paths::lock_path());
+    result
+}
+
+fn run_socket_loop(
+    daemon: Arc<Mutex<Daemon>>,
+    sock_path: std::path::PathBuf,
+    shutdown: Arc<Notify>,
+) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async {
+        .build()?;
+    runtime.block_on(async {
             let listener = UnixListener::bind(&sock_path)?;
             let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
             loop {
@@ -207,17 +245,7 @@ pub fn run_foreground() -> anyhow::Result<()> {
                 }
             }
             Ok(())
-        });
-
-    // Clean shutdown path (only reached through stop --final).
-    {
-        let mut guard = daemon.lock().unwrap();
-        guard.finalize();
-    }
-    let _ = fs::remove_file(&sock_path);
-    let _ = fs::remove_file(paths::pid_path());
-    let _ = fs::remove_file(paths::lock_path());
-    result
+        })
 }
 
 fn guard_records_dir(daemon: &Arc<Mutex<Daemon>>) -> std::path::PathBuf {

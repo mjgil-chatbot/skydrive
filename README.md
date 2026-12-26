@@ -124,5 +124,6 @@ image content, `kill -9` recovery, `no_display` and `capture_denied` paths.
 * `format: "jpeg"` is accepted but the image is always encoded as PNG.
 * `overlay_annotate` stores shapes and reports `applied: false`; it draws nothing yet.
 * Linux AT-SPI semantics are not implemented (window-level window-tree fallback absent).
-* The macOS HUD is a small static status pill; it was not exercised in the headless test
-  environment (HUD creation failure is handled as `degraded`, never fatal).
+* The macOS HUD is a small click-through status pill created on the process main thread
+  (verified visible live: `hud_visible: true`); if creation fails the daemon reports
+  `hud:<reason>` in `degraded` and keeps running.
