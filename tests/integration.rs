@@ -1178,3 +1178,43 @@ fn session_stop_after_cancel_does_not_leak_into_the_next_batch() {
     assert_eq!(reply["landed"], json!(true));
     assert_eq!(reply["results"][0]["landed"], json!(true));
 }
+
+#[test]
+fn press_and_focus_land_via_accessibility_state_when_pixels_do_not_change() {
+    // Static frame: the pixel verifier can never report a change, so `press`/`focus`
+    // must land through the AX state fingerprint instead.
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_STATIC", "1");
+    h.start_daemon();
+    let obs = h.run_json(&["observe", "--json"]);
+    let elements = obs["elements"].as_array().unwrap();
+    let button = elements
+        .iter()
+        .find(|e| e["role"] == json!("AXButton"))
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The fixture's focused element is the text field, so focusing the button is a change.
+    let pressed = h.run_json(&["act", &json!({"press": {"ref": button}}).to_string()]);
+    assert_eq!(pressed["ok"], json!(true));
+    assert_eq!(
+        pressed["results"][0]["landed"],
+        json!(true),
+        "press: {pressed:?}"
+    );
+
+    // A plain click still uses pixel verification and reports landed:false on a static screen.
+    let clicked = h.run_json(&["act", r#"{"click":{"target":{"x":100,"y":100}}}"#]);
+    assert_eq!(clicked["landed"], json!(false));
+
+    // Re-observe so the stored elements reflect the post-press titles, then focus.
+    h.run_json(&["observe", "--json"]);
+    let focused = h.run_json(&["act", &json!({"focus": {"ref": button}}).to_string()]);
+    assert_eq!(
+        focused["results"][0]["landed"],
+        json!(true),
+        "focus: {focused:?}"
+    );
+    let obs = h.run_json(&["observe", "--json"]);
+    assert_eq!(obs["focused"]["ref"], json!(button));
+}

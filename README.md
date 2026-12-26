@@ -110,6 +110,10 @@ with `KeepAlive`/`Restart=always`.
   most recent observe, or an ROI inside the image. One resolver, one unit space.
 * **Refs are checked.** Before dispatching a ref action the daemon re-reads the element
   and refuses with `element_changed` if its role/bounds moved.
+* **Element actions verify through AX too.** `press`/`focus` report `landed: true` when
+  the pixels change *or* the accessibility state fingerprint changes within 300 ms
+  (AXPress of a button that updates another control changes no pixels in the button's
+  own bbox), falling back to the pixel check otherwise.
 * **Bounded & cancellable.** A batch (`update`) is ≤ 12 steps and ≤ 25 s, and each step
   is bounded to ≤ 2 s (typing delays are shortened to fit, `hold` is capped; a step that
   still overruns reports typed `timeout`). A failed step does not abort the batch unless
@@ -189,8 +193,9 @@ and monitor targeting, event ring, recording/replay (including unclean recording
 redaction, unwritable-dir degraded, `--speed` pacing), log file output, MCP stdio
 handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`,
 `permissions request/status`, LaunchAgent unit install, `return_observation`, replay
-`--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, and
-doctor permission hints + measured CPU/RSS.
+`--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, AX
+state fingerprint landing for `press`/`focus`, and doctor permission hints + measured
+CPU/RSS.
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
@@ -199,19 +204,39 @@ Live-verified end to end: both permissions granted under the launchd identity;
 focused window (with `focused` reported, including controls outside the walked tree);
 ROI crops, `format: "jpeg"` (350 KB), recording/replay, overlay shapes, `stop --final`
 (stays quiet), auto-start on the next tool call, and launchd restart after `kill -9` all
-work. Input was verified in a throwaway self-test window: `desktop_act` `type` typed
+work. Input was verified in throwaway self-test windows: `desktop_act` `type` typed
 `hello skydrive` into the focused AXTextField (field read back by the app and by the
-next `observe` as `focused.value`), reporting `landed: true`; clicking into the
-already-focused empty field correctly reported `landed: false` (no pixel change).
+next `observe` as `focused.value`), reporting `landed: true`; `press` (AXPress) on a
+button incremented the app's counter and `landed: true` came from the AX state
+fingerprint (the counter label changed from `count: 0` to `count: 1`); `focus` moved
+the focused element; clicking into an already-focused empty field correctly reported
+`landed: false` (no pixel change).
 
 `skydrive doctor --json` → `measured`:
 
 | Metric | Value |
 |---|---|
-| capture (2940×1912, ScreenCaptureKit) | 67–117 ms (spec target ≤30 ms at 1080p; retina 5.6 MP) |
+| capture (2940×1912, ScreenCaptureKit) | 60–117 ms (spec target ≤30 ms at 1080p; retina 5.6 MP) |
 | idle CPU (500 ms sample) | 0.01–0.35 % (0.0 % with `hud = false`) |
-| peak RSS | ~121 MB while capturing (22.5 MB RGBA frame copies), ~42 MB idle with HUD, 12 MB with `hud = false` |
+| peak RSS | ~107–121 MB while capturing (22.5 MB RGBA/CFData frame copies), ~42 MB idle with HUD, 12 MB with `hud = false` |
 | binary size (release, stripped) | ~3.1 MB |
+
+## Remaining work
+
+1. **Capture latency / peak RSS** — 60–117 ms at 2940×1912 and ~107–121 MB peak vs the
+   §19 nominal budgets (30 ms @1080p, 60 MB). Next step: a streaming `SCStream` path with
+   a reused buffer pool (started on demand / stopped after idle so idle CPU stays ~0).
+2. **Linux AT-SPI runtime validation** — implemented over D-Bus and compile-checked for
+   `x86_64-unknown-linux-gnu`; needs a run on a real X11 desktop with `at-spi2-core`.
+3. **Wayland ScreenCast-portal capture** — `org.freedesktop.portals.ScreenCast` + PipeWire
+   → `ScreenShot2` (Wayland without X11 reports `no_display`; `act` already returns
+   `input_unavailable`).
+4. **Live multi-display overlay verification** — per-screen overlay panels and
+   `monitor_id` targeting are implemented; needs 2+ displays to verify.
+5. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
+   when desired (no public GitHub activity without explicit consent).
+6. **`observe` round-trip latency in `doctor.measured`** — publish capture+encode+encode
+   timing once streaming capture lands.
 
 ## Known limitations (v0.1.0)
 

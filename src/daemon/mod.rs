@@ -997,14 +997,44 @@ impl Daemon {
                 target_desc = format!("focus {reference}");
                 record_detail = json!({"action": kind, "ref": reference});
                 let roi = self.element_roi(display, element.frame_px);
-                verified!(roi, self.backend.focus_element(element.handle))
+                let before_px = if verify {
+                    self.capture_hash(display, &roi)
+                } else {
+                    None
+                };
+                let before_ax = if verify { self.ax_fingerprint() } else { None };
+                self.backend.focus_element(element.handle)?;
+                if verify {
+                    if self.await_ax_change(before_ax) {
+                        Ok(Some(true))
+                    } else {
+                        self.await_landed(display, &roi, before_px)
+                    }
+                } else {
+                    Ok(None)
+                }
             }
             Action::Press { reference } => {
                 let element = self.verify_ref(reference)?;
                 target_desc = format!("press {reference}");
                 record_detail = json!({"action": kind, "ref": reference});
                 let roi = self.element_roi(display, element.frame_px);
-                verified!(roi, self.backend.press_element(element.handle))
+                let before_px = if verify {
+                    self.capture_hash(display, &roi)
+                } else {
+                    None
+                };
+                let before_ax = if verify { self.ax_fingerprint() } else { None };
+                self.backend.press_element(element.handle)?;
+                if verify {
+                    if self.await_ax_change(before_ax) {
+                        Ok(Some(true))
+                    } else {
+                        self.await_landed(display, &roi, before_px)
+                    }
+                } else {
+                    Ok(None)
+                }
             }
         };
 
@@ -1048,6 +1078,55 @@ impl Daemon {
             }
         }
         outcome
+    }
+
+    /// Fingerprint of the currently known elements' accessibility state, used as an
+    /// additional "did it land?" signal for `press` / `focus` (AXPress often produces
+    /// no pixel change in the element's own bbox).
+    fn ax_fingerprint(&self) -> Option<u64> {
+        if self.stored_elements.is_empty() {
+            return None;
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for b in bytes {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for (reference, stored) in &self.stored_elements {
+            mix(reference.as_bytes());
+            match self.backend.recheck_element(stored.handle) {
+                Some(cur) => {
+                    mix(cur.role.as_bytes());
+                    mix(cur.title.as_bytes());
+                    mix(cur.value.unwrap_or_default().as_bytes());
+                    mix(&[cur.enabled as u8, cur.focused as u8, cur.secure as u8]);
+                    for v in cur.frame {
+                        mix(&v.to_bits().to_le_bytes());
+                    }
+                }
+                None => mix(b"gone"),
+            }
+        }
+        Some(hash)
+    }
+
+    fn await_ax_change(&self, before: Option<u64>) -> bool {
+        let Some(before) = before else { return false };
+        let start = Instant::now();
+        loop {
+            if self.control.is_cancelled() {
+                return false;
+            }
+            if self.ax_fingerprint().is_some_and(|now| now != before) {
+                return true;
+            }
+            if start.elapsed() >= VERIFY_WINDOW {
+                return false;
+            }
+            std::thread::sleep(VERIFY_POLL);
+        }
     }
 
     fn await_landed(

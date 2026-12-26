@@ -8,6 +8,7 @@
 //! * `SKYDRIVE_FAKE_NO_DISPLAY=1` — `displays()` returns empty (no_display tests).
 //! * `SKYDRIVE_FAKE_NO_CAPTURE=1` — `capture()` fails with capture_denied.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,8 @@ pub struct FakeBackend {
     no_capture: bool,
     slow_ms: u64,
     displays_override: Mutex<Option<Vec<DisplayInfo>>>,
+    pressed: Mutex<HashSet<u64>>,
+    focused_override: Mutex<Option<u64>>,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -91,6 +94,8 @@ impl FakeBackend {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0),
             displays_override: Mutex::new(displays_override),
+            pressed: Mutex::new(HashSet::new()),
+            focused_override: Mutex::new(None),
         }
     }
 
@@ -98,6 +103,23 @@ impl FakeBackend {
         if self.slow_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(self.slow_ms));
         }
+    }
+
+    fn apply_overrides(&self, elements: Vec<RawElement>) -> Vec<RawElement> {
+        let pressed = self.pressed.lock().unwrap().clone();
+        let focused_override = *self.focused_override.lock().unwrap();
+        elements
+            .into_iter()
+            .map(|mut e| {
+                if pressed.contains(&e.handle) {
+                    e.title.push_str(" [pressed]");
+                }
+                if let Some(h) = focused_override {
+                    e.focused = h == e.handle;
+                }
+                e
+            })
+            .collect()
     }
 
     fn log(&self, entry: serde_json::Value) {
@@ -115,25 +137,37 @@ impl FakeBackend {
     fn elements(&self) -> Vec<RawElement> {
         let path = match std::env::var("SKYDRIVE_FAKE_ELEMENTS") {
             Ok(p) => p,
-            Err(_) => return default_elements(),
+            Err(_) => return self.apply_overrides(default_elements()),
         };
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
-            Err(_) => return default_elements(),
+            Err(_) => return self.apply_overrides(default_elements()),
         };
         let parsed: Vec<FakeElement> = serde_json::from_str(&raw).unwrap_or_default();
+        let pressed = self.pressed.lock().unwrap().clone();
+        let focused_override = *self.focused_override.lock().unwrap();
         parsed
             .into_iter()
             .enumerate()
-            .map(|(i, e)| RawElement {
-                handle: (i + 1) as u64,
-                role: e.role,
-                title: e.title,
-                frame: e.frame,
-                enabled: e.enabled,
-                value: e.value,
-                secure: e.secure,
-                focused: e.focused,
+            .map(|(i, e)| {
+                let handle = (i + 1) as u64;
+                let mut title = e.title;
+                if pressed.contains(&handle) {
+                    title.push_str(" [pressed]");
+                }
+                RawElement {
+                    handle,
+                    role: e.role,
+                    title,
+                    frame: e.frame,
+                    enabled: e.enabled,
+                    value: e.value,
+                    secure: e.secure,
+                    focused: match focused_override {
+                        Some(h) => h == handle,
+                        None => e.focused,
+                    },
+                }
             })
             .collect()
     }
@@ -319,6 +353,7 @@ impl Backend for FakeBackend {
             ));
         }
         self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.pressed.lock().unwrap().insert(handle);
         self.log(json!({"action": "press", "handle": handle}));
         Ok(())
     }
@@ -331,6 +366,7 @@ impl Backend for FakeBackend {
             ));
         }
         self.action_counter.fetch_add(1, Ordering::SeqCst);
+        *self.focused_override.lock().unwrap() = Some(handle);
         self.log(json!({"action": "focus", "handle": handle}));
         Ok(())
     }
