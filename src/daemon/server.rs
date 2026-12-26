@@ -151,12 +151,18 @@ pub fn run_foreground() -> anyhow::Result<()> {
     ignore_fatal_signals();
     let runtime_dir = paths::runtime_dir();
     ensure_private_dir(&runtime_dir)?;
-    let _lock = match acquire_lock() {
-        Ok(lock) => lock,
-        Err(reason) => {
-            // Someone else owns the lock; report and exit cleanly.
-            eprintln!("{reason}");
-            return Ok(());
+    // Singleton lock. If another daemon holds it, wait for that owner to go away
+    // (exit 0 here would make a KeepAlive/launchd restart spin).
+    let _lock = loop {
+        match acquire_lock() {
+            Ok(lock) => break lock,
+            Err(reason) => {
+                if std::env::var("SKYDRIVE_WAIT_FOR_LOCK").as_deref() == Ok("0") {
+                    eprintln!("{reason}");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
         }
     };
 
