@@ -1218,3 +1218,20 @@ fn press_and_focus_land_via_accessibility_state_when_pixels_do_not_change() {
     let obs = h.run_json(&["observe", "--json"]);
     assert_eq!(obs["focused"]["ref"], json!(button));
 }
+
+#[test]
+fn observe_without_image_skips_capture_and_survives_capture_denied() {
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_NO_CAPTURE", "1");
+    h.start_daemon();
+    let obs = h.run_json(&["observe", "--json", "--no-image"]);
+    assert_eq!(obs["ok"], json!(true), "no-image observe: {obs:?}");
+    assert_eq!(obs["bytes"], json!(0));
+    assert_eq!(obs["image"]["width"], json!(800));
+    assert_eq!(obs["elements"].as_array().unwrap().len(), 3);
+    assert_eq!(obs["focused"]["ref"], json!("e3"));
+    assert!(obs.get("image_b64").is_none());
+
+    let denied = h.run_json(&["observe", "--json"]);
+    assert_eq!(denied["ok"], json!(false));
+    assert_eq!(denied["error"]["code"], json!("capture_denied"));
+}

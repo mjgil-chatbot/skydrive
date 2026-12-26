@@ -53,6 +53,10 @@ impl Default for UiConfig {
 pub struct CaptureConfig {
     pub exclude_self: bool,
     pub exclude_apps: Vec<String>,
+    /// Keep a `SCStream` running during capture bursts (fast warm captures) and stop
+    /// it after an idle window; false falls back to per-call screenshots (lower RSS,
+    /// slower warm captures).
+    pub streaming: bool,
 }
 
 impl Default for CaptureConfig {
@@ -60,6 +64,7 @@ impl Default for CaptureConfig {
         Self {
             exclude_self: true,
             exclude_apps: Vec::new(),
+            streaming: true,
         }
     }
 }
@@ -164,6 +169,7 @@ mod tests {
         assert_eq!(c.ui.hud_anchor, "top-right");
         assert!(c.capture.exclude_self);
         assert!(c.capture.exclude_apps.is_empty());
+        assert!(c.capture.streaming);
         assert_eq!(c.input.type_delay_ms, 0);
         assert!(c.runtime.auto_start);
         assert_eq!(c.runtime.log, "off");
@@ -181,6 +187,9 @@ mod tests {
 
     #[test]
     fn partial_document_keeps_other_defaults() {
+        let c = Config::from_toml("[capture]\nstreaming = false\n").unwrap();
+        assert!(!c.capture.streaming);
+        assert!(c.capture.exclude_self);
         let c = Config::from_toml("[record]\nenabled = true\n").unwrap();
         assert!(c.record.enabled);
         assert!(c.record.frames);
@@ -198,6 +207,7 @@ hud_anchor = "top-left"
 [capture]
 exclude_self = true
 exclude_apps = ["com.1password.1password"]
+streaming = false
 
 [input]
 type_delay_ms = 12
@@ -216,6 +226,7 @@ max_bytes = 1000
         let c = Config::from_toml(raw).unwrap();
         assert!(!c.ui.hud);
         assert_eq!(c.capture.exclude_apps, vec!["com.1password.1password"]);
+        assert!(!c.capture.streaming);
         assert_eq!(c.input.type_delay_ms, 12);
         assert!(!c.runtime.auto_start);
         assert_eq!(c.record.dir.as_deref(), Some("/tmp/rec"));

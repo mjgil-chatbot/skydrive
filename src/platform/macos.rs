@@ -59,6 +59,7 @@ pub struct MacBackend {
     registry: Mutex<HashMap<u64, SendAx>>,
     exclude_self: bool,
     exclude_apps: Vec<String>,
+    streaming: bool,
     stream: Mutex<Option<StreamSession>>,
 }
 
@@ -68,6 +69,7 @@ impl MacBackend {
             registry: Mutex::new(HashMap::new()),
             exclude_self: true,
             exclude_apps: Vec::new(),
+            streaming: true,
             stream: Mutex::new(None),
         }
     }
@@ -81,6 +83,13 @@ impl Backend for MacBackend {
     fn configure(&mut self, cfg: &Config) {
         self.exclude_self = cfg.capture.exclude_self;
         self.exclude_apps = cfg.capture.exclude_apps.clone();
+        if self.streaming && !cfg.capture.streaming {
+            if let Ok(mut guard) = self.stream.lock() {
+                let stale = guard.take();
+                drop(stale);
+            }
+        }
+        self.streaming = cfg.capture.streaming;
     }
 
     fn name(&self) -> &'static str {
@@ -146,8 +155,10 @@ impl Backend for MacBackend {
         }
         // Warm path: a running SCStream already produced a frame (no round-trip, no
         // shareable-content query, no per-call ScreenCaptureKit allocations).
-        if let Some(frame) = self.try_stream_frame(display) {
-            return Ok(frame);
+        if self.streaming {
+            if let Some(frame) = self.try_stream_frame(display) {
+                return Ok(frame);
+            }
         }
 
         // Cold path: one-shot screenshot from a fresh filter/config (also seeds the
@@ -170,14 +181,16 @@ impl Backend for MacBackend {
             // Keep ScreenCaptureKit's frame queue shallow to limit its buffer pool.
             stream_config.setQueueDepth(1);
         }
-        let stream_start = Instant::now();
-        match self.ensure_stream(display, &filter, &stream_config) {
-            Ok(()) => crate::log::info(format!(
-                "stream start took {:.1} ms",
-                stream_start.elapsed().as_secs_f64() * 1000.0
-            )),
-            Err(msg) => {
-                crate::log::warn(format!("stream start failed (using cold capture): {msg}"))
+        if self.streaming {
+            let stream_start = Instant::now();
+            match self.ensure_stream(display, &filter, &stream_config) {
+                Ok(()) => crate::log::info(format!(
+                    "stream start took {:.1} ms",
+                    stream_start.elapsed().as_secs_f64() * 1000.0
+                )),
+                Err(msg) => {
+                    crate::log::warn(format!("stream start failed (using cold capture): {msg}"))
+                }
             }
         }
 
