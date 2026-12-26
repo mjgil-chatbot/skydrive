@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::api::{ApiError, Button, Capabilities, DisplayOut};
+use crate::api::{ApiError, Button, Capabilities, DisplayOut, ErrorCode};
 use crate::keys::Chord;
 
 #[cfg(target_os = "linux")]
@@ -44,13 +44,47 @@ impl DisplayInfo {
     }
 }
 
-/// RGBA8 pixels, top-left origin. `rgba` is shared (`Arc`) so the streaming
-/// capture path can hand out frames without copying ~22 MB per observe.
+/// Pixels of a captured frame: either an RGBA buffer (most backends) or a
+/// platform BGRA source (macOS `CVPixelBuffer`) that is converted row-by-row only
+/// when needed, avoiding a full ~22 MB RGBA copy.
+pub trait BgraSource: Send + Sync {
+    /// Call `f(data, row_bytes)` while the BGRA buffer is locked/readable.
+    fn with_bgra(&self, f: &mut dyn FnMut(&[u8], usize)) -> Result<(), String>;
+}
+
+#[derive(Clone)]
+pub enum FramePixels {
+    Rgba(Arc<Vec<u8>>),
+    Bgra(Arc<dyn BgraSource>),
+}
+
+impl std::fmt::Debug for FramePixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FramePixels::Rgba(_) => write!(f, "FramePixels::Rgba(..)"),
+            FramePixels::Bgra(_) => write!(f, "FramePixels::Bgra(..)"),
+        }
+    }
+}
+
+/// RGBA8 or BGRA8 pixels, top-left origin.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
+    pub pixels: FramePixels,
+}
+
+/// Convert one BGRA row to RGBA in place (dst must be at least 4 * px bytes).
+pub fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
+    let pixels = src.len() / 4;
+    for x in 0..pixels {
+        let s = x * 4;
+        dst[s] = src[s + 2];
+        dst[s + 1] = src[s + 1];
+        dst[s + 2] = src[s];
+        dst[s + 3] = src[s + 3];
+    }
 }
 
 impl Frame {
@@ -58,7 +92,7 @@ impl Frame {
         Self {
             width,
             height,
-            rgba: Arc::new(rgba),
+            pixels: FramePixels::Rgba(Arc::new(rgba)),
         }
     }
 
@@ -66,12 +100,142 @@ impl Frame {
         Self {
             width,
             height,
-            rgba,
+            pixels: FramePixels::Rgba(rgba),
         }
     }
 
-    pub fn rgba_slice(&self) -> &[u8] {
-        self.rgba.as_slice()
+    pub fn from_bgra(width: u32, height: u32, source: Arc<dyn BgraSource>) -> Self {
+        Self {
+            width,
+            height,
+            pixels: FramePixels::Bgra(source),
+        }
+    }
+
+    /// The RGBA buffer when this frame is RGBA-backed.
+    pub fn rgba_slice(&self) -> Option<&[u8]> {
+        match &self.pixels {
+            FramePixels::Rgba(buf) => Some(buf.as_slice()),
+            FramePixels::Bgra(_) => None,
+        }
+    }
+
+    pub fn bgra_source(&self) -> Option<Arc<dyn BgraSource>> {
+        match &self.pixels {
+            FramePixels::Bgra(source) => Some(source.clone()),
+            FramePixels::Rgba(_) => None,
+        }
+    }
+
+    /// Full RGBA copy (converts BGRA frames).
+    pub fn to_rgba_vec(&self) -> Result<Vec<u8>, ApiError> {
+        match &self.pixels {
+            FramePixels::Rgba(buf) => Ok(buf.as_ref().clone()),
+            FramePixels::Bgra(source) => {
+                let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
+                let row_len = self.width as usize * 4;
+                let mut error: Option<String> = None;
+                source.with_bgra(&mut |data, row_bytes| {
+                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                        error = Some("BGRA buffer is smaller than the frame".to_string());
+                        return;
+                    }
+                    for y in 0..self.height as usize {
+                        let src = &data[y * row_bytes..y * row_bytes + row_len];
+                        let dst = &mut out[y * row_len..(y + 1) * row_len];
+                        bgra_row_to_rgba(src, dst);
+                    }
+                })
+                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+                if let Some(error) = error {
+                    return Err(ApiError::new(ErrorCode::CaptureDenied, error));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Extract an ROI as an RGBA-backed frame (row-by-row for BGRA frames).
+    pub fn crop(&self, roi: &crate::api::Roi) -> Result<Frame, ApiError> {
+        let r = crate::coords::validate_roi(roi, self.width, self.height)?;
+        match &self.pixels {
+            FramePixels::Rgba(buf) => {
+                let rgba = crate::coords::crop_rgba(buf, self.width, self.height, &r)?;
+                Ok(Frame::from_vec(r.width, r.height, rgba))
+            }
+            FramePixels::Bgra(source) => {
+                let row_len = self.width as usize * 4;
+                let out_row = r.width as usize * 4;
+                let mut out = vec![0u8; out_row * r.height as usize];
+                let mut error: Option<String> = None;
+                source.with_bgra(&mut |data, row_bytes| {
+                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                        error = Some("BGRA buffer is smaller than the frame".to_string());
+                        return;
+                    }
+                    for row in 0..r.height as usize {
+                        let sy = r.y as usize + row;
+                        let start = sy * row_bytes + r.x as usize * 4;
+                        let src = &data[start..start + out_row];
+                        let dst = &mut out[row * out_row..(row + 1) * out_row];
+                        bgra_row_to_rgba(src, dst);
+                    }
+                })
+                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+                if let Some(error) = error {
+                    return Err(ApiError::new(ErrorCode::CaptureDenied, error));
+                }
+                Ok(Frame::from_vec(r.width, r.height, out))
+            }
+        }
+    }
+
+    /// Nearest-neighbor downscale to fit within `max_w` x `max_h`; returns RGBA.
+    pub fn downscale(&self, max_w: u32, max_h: u32) -> Result<(Vec<u8>, u32, u32), ApiError> {
+        let (w, h) = crate::coords::fit_size(self.width, self.height, max_w, max_h);
+        if w == self.width && h == self.height {
+            return Ok((self.to_rgba_vec()?, w, h));
+        }
+        match &self.pixels {
+            FramePixels::Rgba(buf) => Ok(crate::coords::downscale_rgba(
+                buf, self.width, self.height, max_w, max_h,
+            )),
+            FramePixels::Bgra(source) => {
+                let row_len = self.width as usize * 4;
+                let out_row = w as usize * 4;
+                let mut out = vec![0u8; out_row * h as usize];
+                let mut error: Option<String> = None;
+                source.with_bgra(&mut |data, row_bytes| {
+                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                        error = Some("BGRA buffer is smaller than the frame".to_string());
+                        return;
+                    }
+                    for y in 0..h as usize {
+                        let sy = (y as f64 * self.height as f64 / h as f64) as usize;
+                        for x in 0..w as usize {
+                            let sx = (x as f64 * self.width as f64 / w as f64) as usize;
+                            let s = sy * row_bytes + sx * 4;
+                            let d = y * out_row + x * 4;
+                            out[d] = data[s + 2];
+                            out[d + 1] = data[s + 1];
+                            out[d + 2] = data[s];
+                            out[d + 3] = data[s + 3];
+                        }
+                    }
+                })
+                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+                if let Some(error) = error {
+                    return Err(ApiError::new(ErrorCode::CaptureDenied, error));
+                }
+                Ok((out, w, h))
+            }
+        }
+    }
+
+    /// Hash of an ROI's RGBA bytes (used by the post-action verifier).
+    pub fn hash_roi(&self, roi: &crate::api::Roi) -> Option<u64> {
+        let cropped = self.crop(roi).ok()?;
+        Some(crate::coords::hash_bytes(cropped.rgba_slice()?))
     }
 }
 
@@ -146,5 +310,99 @@ pub fn default_backend() -> Box<dyn Backend> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Box::new(fake::FakeBackend::from_env())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Roi;
+
+    struct FakeBgra {
+        data: Vec<u8>,
+        row_bytes: usize,
+        width: u32,
+        height: u32,
+    }
+
+    impl BgraSource for FakeBgra {
+        fn with_bgra(&self, f: &mut dyn FnMut(&[u8], usize)) -> Result<(), String> {
+            f(&self.data, self.row_bytes);
+            Ok(())
+        }
+    }
+
+    fn rgba_fixture(width: u32, height: u32) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                rgba[i] = (x * 7 % 251) as u8;
+                rgba[i + 1] = (y * 5 % 251) as u8;
+                rgba[i + 2] = ((x + y) * 3 % 251) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    fn bgra_frame(width: u32, height: u32, padding: usize) -> (Vec<u8>, Frame) {
+        let rgba = rgba_fixture(width, height);
+        let row_bytes = width as usize * 4 + padding;
+        let mut data = vec![0u8; row_bytes * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let s = (y * width as usize + x) * 4;
+                let d = y * row_bytes + x * 4;
+                data[d] = rgba[s + 2];
+                data[d + 1] = rgba[s + 1];
+                data[d + 2] = rgba[s];
+                data[d + 3] = rgba[s + 3];
+            }
+        }
+        let frame = Frame::from_bgra(
+            width,
+            height,
+            Arc::new(FakeBgra {
+                data: data.clone(),
+                row_bytes,
+                width,
+                height,
+            }),
+        );
+        (rgba, frame)
+    }
+
+    #[test]
+    fn bgra_frame_converts_and_crops_like_rgba() {
+        let (rgba, bgra) = bgra_frame(37, 23, 8);
+        let reference = Frame::from_vec(37, 23, rgba);
+        assert_eq!(bgra.to_rgba_vec().unwrap(), reference.to_rgba_vec().unwrap());
+        let roi = Roi { x: 5, y: 3, width: 11, height: 7 };
+        let a = bgra.crop(&roi).unwrap();
+        let b = reference.crop(&roi).unwrap();
+        assert_eq!(a.rgba_slice().unwrap(), b.rgba_slice().unwrap());
+        assert_eq!(bgra.hash_roi(&roi), reference.hash_roi(&roi));
+    }
+
+    #[test]
+    fn bgra_frame_downscales_like_rgba() {
+        let (rgba, bgra) = bgra_frame(40, 30, 4);
+        let reference = Frame::from_vec(40, 30, rgba);
+        let (a, aw, ah) = bgra.downscale(20, 20).unwrap();
+        let (b, bw, bh) = reference.downscale(20, 20).unwrap();
+        assert_eq!((aw, ah), (bw, bh));
+        assert_eq!(a, b);
+        // Downscale cap larger than the frame returns the unchanged full frame.
+        let (full, w, h) = bgra.downscale(200, 200).unwrap();
+        assert_eq!((w, h), (40, 30));
+        assert_eq!(full, reference.to_rgba_vec().unwrap());
+    }
+
+    #[test]
+    fn crop_rejects_out_of_bounds_roi() {
+        let (_, bgra) = bgra_frame(10, 10, 0);
+        let roi = Roi { x: 8, y: 8, width: 5, height: 5 };
+        assert!(bgra.crop(&roi).is_err());
     }
 }

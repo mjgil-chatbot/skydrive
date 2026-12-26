@@ -5,6 +5,7 @@ pub mod api;
 pub mod config;
 pub mod coords;
 pub mod daemon;
+pub mod image_encode;
 pub mod keys;
 pub mod log;
 pub mod mcp;

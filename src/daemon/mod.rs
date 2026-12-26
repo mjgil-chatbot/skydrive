@@ -383,10 +383,8 @@ impl Daemon {
                 measured.insert("capture_height".into(), json!(frame.height));
                 // Full observe pipeline without IPC: capture + PNG/JPEG encode + base64.
                 let encode_start = Instant::now();
-                let encoded = encode_png(frame.rgba_slice(), frame.width, frame.height);
-                let mut encoded_len = None;
+                let encoded = crate::image_encode::encode_frame(&frame, "png");
                 if let Ok(bytes) = encoded {
-                    encoded_len = Some(bytes.len());
                     let _b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     measured.insert(
                         "encode_ms".into(),
@@ -397,7 +395,6 @@ impl Daemon {
                         json!((start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
                     );
                 }
-                let _ = encoded_len;
                 // Release the cold frame before the warm pass so the two ~22 MB frames
                 // never overlap in memory.
                 drop(frame);
@@ -408,7 +405,7 @@ impl Daemon {
                         "capture_warm_ms".into(),
                         json!((warm_start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
                     );
-                    if let Ok(bytes) = encode_png(warm.rgba_slice(), warm.width, warm.height) {
+                    if let Ok(bytes) = crate::image_encode::encode_frame(&warm, "png") {
                         let _b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                         measured.insert(
                             "observe_warm_ms".into(),
@@ -485,36 +482,26 @@ impl Daemon {
         let (source_frame, roi_origin) = match (args.roi, frame) {
             (Some(roi), Some(frame)) => {
                 let r = validate_roi(&roi, frame.width, frame.height)?;
-                let rgba = crop_rgba(frame.rgba_slice(), frame.width, frame.height, &r)?;
-                (
-                    Some(Frame::from_vec(r.width, r.height, rgba)),
-                    Some([r.x, r.y]),
-                )
+                (Some(frame.crop(&r)?), Some([r.x, r.y]))
             }
             (None, Some(frame)) => (Some(frame), None),
             (None, None) => (None, None),
             (Some(_), None) => (None, None),
         };
 
-        // Avoid copying the full frame when no downscale is requested.
+        // Downscale on demand; BGRA-backed frames are sampled directly without a
+        // full RGBA conversion.
         let downscaled: Option<(Vec<u8>, u32, u32)> = match (&source_frame, args.max_size) {
-            (Some(source), Some([mw, mh])) => Some(crate::coords::downscale_rgba(
-                source.rgba_slice(),
-                source.width,
-                source.height,
-                mw,
-                mh,
-            )),
+            (Some(source), Some([mw, mh])) => Some(source.downscale(mw, mh)?),
             _ => None,
         };
-        let (out_rgba, out_w, out_h): (Option<&[u8]>, u32, u32) = match (&downscaled, &source_frame)
-        {
-            (Some((rgba, w, h)), _) => (Some(rgba.as_slice()), *w, *h),
-            (None, Some(source)) => (Some(source.rgba_slice()), source.width, source.height),
-            (None, None) => (None, display.width, display.height),
+        let out_dims = match (&downscaled, &source_frame) {
+            (Some((_, w, h)), _) => (*w, *h),
+            (None, Some(source)) => (source.width, source.height),
+            (None, None) => (display.width, display.height),
         };
-        // Remember the pre-downscale dimensions, then release the pixel buffers as
-        // soon as the image is encoded (they are ~22 MB each on a retina display).
+        // Remember the pre-downscale dimensions, then release frames as soon as the
+        // image is encoded (they are shared with ScreenCaptureKit's pixel buffers).
         let source_dims = source_frame
             .as_ref()
             .map(|f| (f.width, f.height))
@@ -597,17 +584,20 @@ impl Daemon {
         };
         let mut image_bytes: Option<Vec<u8>> = None;
         if args.include_image {
-            let rgba = out_rgba.ok_or_else(|| {
+            let source = source_frame.as_ref().ok_or_else(|| {
                 ApiError::new(ErrorCode::CaptureDenied, "capture produced no image data")
             })?;
-            let bytes = if format_name == "jpeg" {
-                crate::png_util::encode_jpeg(rgba, out_w, out_h)?
+            let bytes = if let Some((rgba, w, h)) = &downscaled {
+                if format_name == "jpeg" {
+                    crate::png_util::encode_jpeg(rgba, *w, *h)?
+                } else {
+                    encode_png(rgba, *w, *h)?
+                }
             } else {
-                encode_png(rgba, out_w, out_h)?
+                crate::image_encode::encode_frame(source, format_name)?
             };
             image_bytes = Some(bytes);
         }
-        let out_dims = (out_w, out_h);
         drop(downscaled);
         drop(source_frame);
 
@@ -901,8 +891,8 @@ impl Daemon {
             Vec::new()
         };
         let frame = self.backend.capture(display, &excludes).ok()?;
-        let crop = crop_rgba(frame.rgba_slice(), frame.width, frame.height, roi).ok()?;
-        Some(hash_bytes(&crop))
+        let crop = frame.crop(roi).ok()?;
+        Some(hash_bytes(crop.rgba_slice()?))
     }
 
     fn exec_step(

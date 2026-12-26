@@ -37,7 +37,7 @@ use objc2_screen_capture_kit::{
     SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
-use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
+use super::{Backend, BgraSource, DisplayInfo, Frame, Permissions, RawElement};
 use crate::api::{ApiError, Button, Capabilities, ErrorCode};
 use crate::config::Config;
 use crate::keys::{Chord, Modifier};
@@ -208,7 +208,8 @@ impl Backend for MacBackend {
                 let sample = unsafe { &*sample };
                 let image_buffer = unsafe { sample.image_buffer() }
                     .ok_or_else(|| "sample buffer has no image buffer".to_string())?;
-                cvpixelbuffer_to_rgba(&image_buffer)
+                let pixel_frame = PixelBufferFrame::new(image_buffer)?;
+                Ok(Arc::new(pixel_frame).into_frame())
             })();
             let _ = tx_shot.send(result);
         });
@@ -541,10 +542,77 @@ unsafe impl Send for SendStream {}
 unsafe impl Sync for SendStream {}
 
 /// A retained ScreenCaptureKit frame (IOSurface-backed CVPixelBuffer). Retaining it is
-/// cheap; the BGRA->RGBA copy happens only when a capture actually consumes it.
+/// cheap; BGRA pixels are converted row-by-row only where a consumer needs them.
 struct SendImageBuffer(CFRetained<CVImageBuffer>);
 unsafe impl Send for SendImageBuffer {}
 unsafe impl Sync for SendImageBuffer {}
+
+/// `BgraSource` over a retained CVPixelBuffer; locking happens per access.
+struct PixelBufferFrame {
+    buffer: CFRetained<CVImageBuffer>,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: CFRetained refcounts the immutable pixel buffer; access is serialized by the
+// daemon's single-writer lock and CoreVideo's base-address lock.
+unsafe impl Send for PixelBufferFrame {}
+unsafe impl Sync for PixelBufferFrame {}
+
+impl PixelBufferFrame {
+    fn new(buffer: CFRetained<CVImageBuffer>) -> Result<Self, String> {
+        let pixel_buffer = (&*buffer as *const CVImageBuffer) as *mut c_void;
+        let format = unsafe { CVPixelBufferGetPixelFormatType(pixel_buffer) };
+        if format != PIXEL_FORMAT_BGRA {
+            return Err(format!(
+                "unsupported CVPixelBuffer pixel format 0x{format:08x} (expected BGRA)"
+            ));
+        }
+        let width = unsafe { CVPixelBufferGetWidth(pixel_buffer) } as u32;
+        let height = unsafe { CVPixelBufferGetHeight(pixel_buffer) } as u32;
+        if width == 0 || height == 0 {
+            return Err("empty pixel buffer".to_string());
+        }
+        Ok(Self {
+            buffer,
+            width,
+            height,
+        })
+    }
+
+    fn into_frame(self: Arc<Self>) -> Frame {
+        Frame::from_bgra(self.width, self.height, self)
+    }
+}
+
+impl BgraSource for PixelBufferFrame {
+    fn with_bgra(&self, f: &mut dyn FnMut(&[u8], usize)) -> Result<(), String> {
+        let pixel_buffer = (&*self.buffer as *const CVImageBuffer) as *mut c_void;
+        let locked = unsafe {
+            CVPixelBufferLockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY)
+        };
+        if locked != 0 {
+            return Err(format!("CVPixelBufferLockBaseAddress failed: {locked}"));
+        }
+        let result = (|| -> Result<(), String> {
+            let row_bytes = unsafe { CVPixelBufferGetBytesPerRow(pixel_buffer) };
+            let base = unsafe { CVPixelBufferGetBaseAddress(pixel_buffer) } as *const u8;
+            if base.is_null() || row_bytes < self.width as usize * 4 {
+                return Err("malformed pixel buffer".to_string());
+            }
+            // SAFETY: the buffer is locked read-only for row_bytes * height bytes.
+            let data = unsafe {
+                std::slice::from_raw_parts(base, row_bytes * self.height as usize)
+            };
+            f(data, row_bytes);
+            Ok(())
+        })();
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
+        }
+        result
+    }
+}
 
 struct StreamShared {
     display_id: String,
@@ -742,10 +810,10 @@ impl MacBackend {
                     .map(|b| SendImageBuffer(unsafe { CFRetained::retain(NonNull::from(&*b.0)) }))
             };
             if let Some(buffer) = buffer {
-                match cvpixelbuffer_to_rgba(&buffer.0) {
-                    Ok(frame) => return Some(frame),
+                match PixelBufferFrame::new(buffer.0) {
+                    Ok(pixel_frame) => return Some(Arc::new(pixel_frame).into_frame()),
                     Err(err) => {
-                        crate::log::warn(format!("stream frame conversion failed: {err}"));
+                        crate::log::warn(format!("stream frame unusable: {err}"));
                         return None;
                     }
                 }
@@ -985,67 +1053,6 @@ unsafe extern "C" {
 
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
-
-/// Copy a ScreenCaptureKit CVPixelBuffer (BGRA) into RGBA8 with a single frame copy
-/// (optionally reusing an existing allocation).
-fn cvpixelbuffer_to_rgba_into(
-    image_buffer: &CVImageBuffer,
-    reuse: Option<Vec<u8>>,
-) -> Result<(Vec<u8>, u32, u32), String> {
-    let pixel_buffer = (image_buffer as *const CVImageBuffer) as *mut c_void;
-    let format = unsafe { CVPixelBufferGetPixelFormatType(pixel_buffer) };
-    if format != PIXEL_FORMAT_BGRA {
-        return Err(format!(
-            "unsupported CVPixelBuffer pixel format 0x{format:08x} (expected BGRA)"
-        ));
-    }
-    let locked =
-        unsafe { CVPixelBufferLockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
-    if locked != 0 {
-        return Err(format!("CVPixelBufferLockBaseAddress failed: {locked}"));
-    }
-    let result = (|| -> Result<(Vec<u8>, u32, u32), String> {
-        let width = unsafe { CVPixelBufferGetWidth(pixel_buffer) };
-        let height = unsafe { CVPixelBufferGetHeight(pixel_buffer) };
-        let row_bytes = unsafe { CVPixelBufferGetBytesPerRow(pixel_buffer) };
-        let base = unsafe { CVPixelBufferGetBaseAddress(pixel_buffer) } as *const u8;
-        if width == 0 || height == 0 || base.is_null() || row_bytes < width * 4 {
-            return Err("empty or malformed pixel buffer".to_string());
-        }
-        let len = width * height * 4;
-        let mut rgba = match reuse {
-            Some(mut buffer) if buffer.len() == len => {
-                buffer.clear();
-                buffer.resize(len, 0);
-                buffer
-            }
-            _ => vec![0u8; len],
-        };
-        // SAFETY: the buffer is locked read-only for `row_bytes * height` bytes.
-        let source = unsafe { std::slice::from_raw_parts(base, row_bytes * height) };
-        for y in 0..height {
-            let src_row = &source[y * row_bytes..y * row_bytes + width * 4];
-            let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-            for x in 0..width {
-                let s = x * 4;
-                dst_row[s] = src_row[s + 2];
-                dst_row[s + 1] = src_row[s + 1];
-                dst_row[s + 2] = src_row[s];
-                dst_row[s + 3] = src_row[s + 3];
-            }
-        }
-        Ok((rgba, width as u32, height as u32))
-    })();
-    unsafe {
-        CVPixelBufferUnlockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
-    }
-    result
-}
-
-fn cvpixelbuffer_to_rgba(image_buffer: &CVImageBuffer) -> Result<Frame, String> {
-    let (rgba, width, height) = cvpixelbuffer_to_rgba_into(image_buffer, None)?;
-    Ok(Frame::from_vec(width, height, rgba))
-}
 
 fn mouse_events(button: Button) -> (CGEventType, CGEventType, CGMouseButton) {
     match button {
