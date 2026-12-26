@@ -1,0 +1,13 @@
+when:
+  - event: [push, pull_request]
+
+steps:
+  test:
+    image: rust:1.92-bookworm
+    commands:
+      - apt-get update && apt-get install -y --no-install-recommends libx11-dev libxtst-dev libxcb1-dev pkg-config
+      - cargo test --release --locked
+  macos:
+    image: macos-26-arm64
+    commands:
+      - cargo test --release --locked

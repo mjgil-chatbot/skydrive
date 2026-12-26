@@ -1,0 +1,322 @@
+// 0BSD — see LICENSE.
+//! Deterministic in-memory backend for tests (`SKYDRIVE_BACKEND=fake`).
+//!
+//! Fixture (all optional, read fresh on every call so tests can mutate them):
+//! * `SKYDRIVE_FAKE_LOG`    — actions are appended here as JSON lines.
+//! * `SKYDRIVE_FAKE_ELEMENTS` — JSON array of `{role,title,frame:[x,y,w,h],enabled,value,secure}`.
+//! * `SKYDRIVE_FAKE_STATIC=1` — captures never change (for landed:false tests).
+//! * `SKYDRIVE_FAKE_NO_DISPLAY=1` — `displays()` returns empty (no_display tests).
+//! * `SKYDRIVE_FAKE_NO_CAPTURE=1` — `capture()` fails with capture_denied.
+
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
+use crate::api::{ApiError, Button, Capabilities, ErrorCode};
+use crate::keys::Chord;
+
+#[derive(Debug, Clone, Deserialize)]
+struct FakeElement {
+    role: String,
+    #[serde(default)]
+    title: String,
+    frame: [f64; 4],
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    secure: bool,
+    #[serde(default)]
+    focused: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub struct FakeBackend {
+    action_counter: AtomicU64,
+    pointer: Mutex<(f64, f64)>,
+    static_frames: bool,
+    no_display: bool,
+    no_capture: bool,
+    displays_override: Mutex<Option<Vec<DisplayInfo>>>,
+}
+
+fn env_flag(name: &str) -> bool {
+    matches!(std::env::var(name).as_deref(), Ok("1") | Ok("true"))
+}
+
+impl FakeBackend {
+    pub fn from_env() -> Self {
+        let displays_override = std::env::var("SKYDRIVE_FAKE_DISPLAYS")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+            .map(|items| {
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| DisplayInfo {
+                        monitor_id: v["monitor_id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("fake-{i}")),
+                        display_id: v["display_id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("display-{i}")),
+                        width: v["width"].as_u64().unwrap_or(800) as u32,
+                        height: v["height"].as_u64().unwrap_or(600) as u32,
+                        scale: v["scale"].as_f64().unwrap_or(1.0),
+                        origin_x: v["origin_x"].as_f64().unwrap_or(0.0),
+                        origin_y: v["origin_y"].as_f64().unwrap_or(0.0),
+                        primary: v["primary"].as_bool().unwrap_or(i == 0),
+                    })
+                    .collect::<Vec<_>>()
+            });
+        Self {
+            action_counter: AtomicU64::new(0),
+            pointer: Mutex::new((400.0, 300.0)),
+            static_frames: env_flag("SKYDRIVE_FAKE_STATIC"),
+            no_display: env_flag("SKYDRIVE_FAKE_NO_DISPLAY"),
+            no_capture: env_flag("SKYDRIVE_FAKE_NO_CAPTURE"),
+            displays_override: Mutex::new(displays_override),
+        }
+    }
+
+    fn log(&self, entry: serde_json::Value) {
+        if let Ok(path) = std::env::var("SKYDRIVE_FAKE_LOG") {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{entry}");
+            }
+        }
+    }
+
+    fn elements(&self) -> Vec<RawElement> {
+        let path = match std::env::var("SKYDRIVE_FAKE_ELEMENTS") {
+            Ok(p) => p,
+            Err(_) => return default_elements(),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(_) => return default_elements(),
+        };
+        let parsed: Vec<FakeElement> = serde_json::from_str(&raw).unwrap_or_default();
+        parsed
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| RawElement {
+                handle: (i + 1) as u64,
+                role: e.role,
+                title: e.title,
+                frame: e.frame,
+                enabled: e.enabled,
+                value: e.value,
+                secure: e.secure,
+                focused: e.focused,
+            })
+            .collect()
+    }
+}
+
+fn default_elements() -> Vec<RawElement> {
+    vec![
+        RawElement {
+            handle: 1,
+            role: "AXWindow".into(),
+            title: "Fixture".into(),
+            frame: [0.0, 0.0, 800.0, 600.0],
+            enabled: true,
+            value: None,
+            secure: false,
+            focused: false,
+        },
+        RawElement {
+            handle: 2,
+            role: "AXButton".into(),
+            title: "Search".into(),
+            frame: [10.0, 20.0, 100.0, 30.0],
+            enabled: true,
+            value: None,
+            secure: false,
+            focused: false,
+        },
+        RawElement {
+            handle: 3,
+            role: "AXTextField".into(),
+            title: "Query".into(),
+            frame: [120.0, 20.0, 200.0, 30.0],
+            enabled: true,
+            value: Some(String::new()),
+            secure: false,
+            focused: true,
+        },
+    ]
+}
+
+impl Backend for FakeBackend {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            capture: !self.no_display,
+            input: !self.no_display,
+            semantics: !self.no_display,
+            wayland: false,
+        }
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions {
+            screen_recording: !self.no_capture && !self.no_display,
+            accessibility: !self.no_display,
+        }
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayInfo>, ApiError> {
+        if self.no_display {
+            return Ok(Vec::new());
+        }
+        if let Some(override_list) = self.displays_override.lock().unwrap().as_ref() {
+            return Ok(override_list.clone());
+        }
+        Ok(vec![DisplayInfo {
+            monitor_id: "fake-0".into(),
+            display_id: "display-0".into(),
+            width: 800,
+            height: 600,
+            scale: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            primary: true,
+        }])
+    }
+
+    fn capture(&self, display: &DisplayInfo, _exclude_windows: &[u64]) -> Result<Frame, ApiError> {
+        if self.no_capture {
+            return Err(ApiError::new(
+                ErrorCode::CaptureDenied,
+                "screen recording permission is not granted",
+            ));
+        }
+        let (w, h) = (display.width, display.height);
+        let count = if self.static_frames {
+            0
+        } else {
+            self.action_counter.load(Ordering::SeqCst)
+        };
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) as usize) * 4;
+                rgba[i] = (x % 256) as u8;
+                rgba[i + 1] = (y % 256) as u8;
+                // The whole frame depends on the action counter so any ROI sees a change.
+                rgba[i + 2] = ((x + y + count as u32) % 256) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        Ok(Frame {
+            width: w,
+            height: h,
+            rgba,
+        })
+    }
+
+    fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {
+        Ok(self.elements())
+    }
+
+    fn recheck_element(&self, handle: u64) -> Option<RawElement> {
+        self.elements().into_iter().find(|e| e.handle == handle)
+    }
+
+    fn pointer_position(&self) -> Option<(f64, f64)> {
+        Some(*self.pointer.lock().unwrap())
+    }
+
+    fn move_pointer(&self, gx: f64, gy: f64) -> Result<(), ApiError> {
+        *self.pointer.lock().unwrap() = (gx, gy);
+        self.log(json!({"action": "move", "x": gx, "y": gy}));
+        Ok(())
+    }
+
+    fn click(&self, gx: f64, gy: f64, button: Button, count: u32) -> Result<(), ApiError> {
+        *self.pointer.lock().unwrap() = (gx, gy);
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "click", "x": gx, "y": gy, "button": button, "count": count}));
+        Ok(())
+    }
+
+    fn drag(&self, from: (f64, f64), to: (f64, f64), button: Button) -> Result<(), ApiError> {
+        *self.pointer.lock().unwrap() = to;
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "drag", "from": [from.0, from.1], "to": [to.0, to.1], "button": button}));
+        Ok(())
+    }
+
+    fn scroll(&self, gx: f64, gy: f64, dx: i32, dy: i32) -> Result<(), ApiError> {
+        *self.pointer.lock().unwrap() = (gx, gy);
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "scroll", "x": gx, "y": gy, "dx": dx, "dy": dy}));
+        Ok(())
+    }
+
+    fn key(&self, chord: &Chord) -> Result<(), ApiError> {
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "key", "key": chord.key, "modifiers": chord.modifiers.iter().map(|m| m.name()).collect::<Vec<_>>()}));
+        Ok(())
+    }
+
+    fn key_down(&self, chord: &Chord) -> Result<(), ApiError> {
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "key_down", "key": chord.key}));
+        Ok(())
+    }
+
+    fn key_up(&self, chord: &Chord) -> Result<(), ApiError> {
+        self.log(json!({"action": "key_up", "key": chord.key}));
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), ApiError> {
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "type", "text": text, "delay_ms": delay_ms}));
+        Ok(())
+    }
+
+    fn press_element(&self, handle: u64) -> Result<(), ApiError> {
+        if self.recheck_element(handle).is_none() {
+            return Err(ApiError::new(
+                ErrorCode::ElementChanged,
+                format!("element handle {handle} disappeared"),
+            ));
+        }
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "press", "handle": handle}));
+        Ok(())
+    }
+
+    fn focus_element(&self, handle: u64) -> Result<(), ApiError> {
+        if self.recheck_element(handle).is_none() {
+            return Err(ApiError::new(
+                ErrorCode::ElementChanged,
+                format!("element handle {handle} disappeared"),
+            ));
+        }
+        self.action_counter.fetch_add(1, Ordering::SeqCst);
+        self.log(json!({"action": "focus", "handle": handle}));
+        Ok(())
+    }
+}

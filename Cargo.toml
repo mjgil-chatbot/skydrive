@@ -1,0 +1,55 @@
+[package]
+name = "skydrive"
+version = "0.1.0"
+edition = "2024"
+license = "0BSD"
+description = "Minimal desktop eyes & hands daemon for rust-chatbot (0BSD)"
+publish = false
+
+[lib]
+name = "skydrive"
+path = "src/lib.rs"
+
+[[bin]]
+name = "skydrive"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+png = "0.17"
+rmcp = { version = "1.2.0", features = ["server", "transport-io", "macros", "schemars"] }
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tokio = { version = "1.50", features = ["full"] }
+toml = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["std", "NSApplication", "NSPanel", "NSWindow", "NSScreen", "NSTextField", "NSColor", "NSView", "NSResponder"] }
+objc2-application-services = { version = "0.3", features = ["std", "Accessibility", "AXError", "AXValue", "AXConstants", "AXActionConstants", "AXRoleConstants", "AXNotificationConstants"] }
+objc2-core-foundation = { version = "0.3", features = ["std", "CFCGTypes", "CFDictionary", "CFArray", "CFBase"] }
+objc2-core-graphics = { version = "0.3", features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGDirectDisplayMetal", "CGDisplayStream", "CGWindowLevel", "CGSession", "CGColorSpace", "CGContext", "CGImage", "CGRenderingBufferProvider", "CGGeometry", "CGDirectPalette"] }
+objc2-foundation = { version = "0.3", features = ["std", "NSArray", "NSDictionary", "NSString", "NSGeometry", "NSValue", "NSObject", "NSThread", "NSRunLoop", "NSURL", "NSBundle", "NSNotification"] }
+objc2-screen-capture-kit = { version = "0.3", features = ["std", "SCShareableContent", "SCStream", "SCScreenshotManager", "SCError"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1

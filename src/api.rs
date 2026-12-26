@@ -1,0 +1,450 @@
+// 0BSD — see LICENSE. Personal desktop eyes & hands for rust-chatbot.
+//! Wire types shared by the daemon, the CLI, the MCP bridge and the recorder.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const TOOL_OBSERVE: &str = "desktop_observe";
+pub const TOOL_ACT: &str = "desktop_act";
+pub const TOOL_SESSION_STATUS: &str = "session_status";
+pub const TOOL_SESSION_STOP: &str = "session_stop";
+pub const TOOL_SESSION_RESUME: &str = "session_resume";
+pub const TOOL_OVERLAY_ANNOTATE: &str = "overlay_annotate";
+pub const TOOL_RECORD_START: &str = "record_start";
+pub const TOOL_RECORD_STOP: &str = "record_stop";
+
+/// The eight tool names exposed over MCP, in display order.
+pub const MCP_TOOLS: [&str; 8] = [
+    TOOL_OBSERVE,
+    TOOL_ACT,
+    TOOL_SESSION_STATUS,
+    TOOL_SESSION_STOP,
+    TOOL_SESSION_RESUME,
+    TOOL_OVERLAY_ANNOTATE,
+    TOOL_RECORD_START,
+    TOOL_RECORD_STOP,
+];
+
+/// Internal daemon operations used by the CLI (never exposed over MCP).
+pub const OP_PING: &str = "__ping";
+pub const OP_STOP_FINAL: &str = "__stop_final";
+pub const OP_EVENTS: &str = "__events";
+pub const OP_RECORD_STATUS: &str = "__record_status";
+pub const OP_DOCTOR: &str = "__doctor";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl ApiError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::BadRequest, message)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NoDisplay,
+    CaptureDenied,
+    AccessibilityDenied,
+    InputUnavailable,
+    ElementChanged,
+    Timeout,
+    DaemonUnavailable,
+    BadRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub id: Option<u64>,
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+impl Request {
+    pub fn new(tool: impl Into<String>, args: Value) -> Self {
+        Self {
+            id: None,
+            tool: tool.into(),
+            args,
+        }
+    }
+}
+
+/// One-line reply envelope: `{"ok":true, ...fields}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub body: Map<String, Value>,
+}
+
+impl Reply {
+    pub fn ok<T: Serialize>(value: T) -> Self {
+        match serde_json::to_value(value) {
+            Ok(Value::Object(mut map)) => {
+                map.insert("ok".into(), Value::Bool(true));
+                Self {
+                    ok: true,
+                    body: map,
+                }
+            }
+            Ok(other) => {
+                let mut map = Map::new();
+                map.insert("value".into(), other);
+                Self {
+                    ok: true,
+                    body: map,
+                }
+            }
+            Err(e) => Self::err(ApiError::bad_request(format!(
+                "reply serialization failed: {e}"
+            ))),
+        }
+    }
+
+    pub fn err(error: ApiError) -> Self {
+        let mut body = Map::new();
+        body.insert("error".into(), serde_json::to_value(&error).unwrap());
+        Self { ok: false, body }
+    }
+
+    pub fn from_value(v: Value) -> Self {
+        match v {
+            Value::Object(map) => {
+                let ok = map.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                Self { ok, body: map }
+            }
+            other => {
+                let mut map = Map::new();
+                map.insert("value".into(), other);
+                Self {
+                    ok: false,
+                    body: map,
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.body.get(key)
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| Value::Null)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Space {
+    Px,
+    Norm,
+}
+
+impl Default for Space {
+    fn default() -> Self {
+        Space::Px
+    }
+}
+
+/// A point target: a normalized/pixel coordinate or an element ref.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum PointSpec {
+    Ref {
+        #[serde(rename = "ref")]
+        reference: String,
+    },
+    Coord {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        space: Space,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Move {
+        target: PointSpec,
+    },
+    Click {
+        target: PointSpec,
+        #[serde(default)]
+        button: Button,
+        #[serde(default = "default_one")]
+        count: u32,
+    },
+    Drag {
+        from: PointSpec,
+        to: PointSpec,
+        #[serde(default)]
+        button: Button,
+    },
+    Scroll {
+        target: PointSpec,
+        #[serde(default)]
+        dx: i32,
+        #[serde(default)]
+        dy: i32,
+    },
+    Key {
+        chord: Vec<String>,
+    },
+    Hold {
+        chord: Vec<String>,
+        duration_ms: u64,
+    },
+    Release {
+        chord: Vec<String>,
+    },
+    Type {
+        text: String,
+        #[serde(default)]
+        delay_ms: Option<u64>,
+    },
+    Focus {
+        #[serde(rename = "ref")]
+        reference: String,
+    },
+    Press {
+        #[serde(rename = "ref")]
+        reference: String,
+    },
+}
+
+impl Action {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Action::Move { .. } => "move",
+            Action::Click { .. } => "click",
+            Action::Drag { .. } => "drag",
+            Action::Scroll { .. } => "scroll",
+            Action::Key { .. } => "key",
+            Action::Hold { .. } => "hold",
+            Action::Release { .. } => "release",
+            Action::Type { .. } => "type",
+            Action::Focus { .. } => "focus",
+            Action::Press { .. } => "press",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Roi {
+    pub x: i64,
+    pub y: i64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ObserveArgs {
+    #[serde(default)]
+    pub monitor_id: Option<String>,
+    #[serde(default)]
+    pub roi: Option<Roi>,
+    #[serde(default = "default_true")]
+    pub include_image: bool,
+    #[serde(default = "default_true")]
+    pub include_semantics: bool,
+    #[serde(default)]
+    pub max_size: Option<[u32; 2]>,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default)]
+    pub text_limit: Option<u32>,
+}
+
+fn default_format() -> String {
+    "png".into()
+}
+
+impl Default for ObserveArgs {
+    fn default() -> Self {
+        Self {
+            monitor_id: None,
+            roi: None,
+            include_image: true,
+            include_semantics: true,
+            max_size: None,
+            format: "png".into(),
+            text_limit: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ActArgs {
+    #[serde(default)]
+    pub action: Option<Action>,
+    #[serde(default)]
+    pub update: Option<Vec<Action>>,
+    #[serde(default)]
+    pub monitor_id: Option<String>,
+    #[serde(default)]
+    pub return_observation: bool,
+    #[serde(default = "default_true")]
+    pub verify: bool,
+    #[serde(default)]
+    pub stop_on_error: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct SessionStopArgs {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct OverlayArgs {
+    #[serde(default)]
+    pub shapes: Vec<Value>,
+    #[serde(default)]
+    pub hover_to_clear: Option<bool>,
+    #[serde(default)]
+    pub auto_clear_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FactKind {
+    Start,
+    StopFinal,
+    RecordStart,
+    RecordStop,
+    Observe,
+    Act,
+    ActResult,
+    Degraded,
+}
+
+/// One event ring / recording entry (JSONL line).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionFact {
+    pub seq: u64,
+    pub ts: String,
+    pub kind: FactKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+pub fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi_origin: Option<[i64; 2]>,
+    /// Monitor-space size of the delivered image before a `max_size` downscale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElementOut {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub role: String,
+    pub title: String,
+    pub frame: [f64; 4],
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FocusedOut {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub role: String,
+    pub value: String,
+    pub secure: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepResult {
+    pub step: usize,
+    pub landed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Capabilities {
+    pub capture: bool,
+    pub input: bool,
+    pub semantics: bool,
+    pub wayland: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayOut {
+    pub monitor_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub primary: bool,
+}

@@ -1,0 +1,229 @@
+// 0BSD — see LICENSE.
+//! §6/§11.2 stdio MCP bridge: thin stateless forwarder to the daemon socket.
+//! Auto-starts the daemon when the socket is missing. stdout is JSON-RPC only.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, Content, Implementation, InitializeResult, JsonObject,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ServerHandler, ServiceExt};
+use serde_json::{Value, json};
+
+use crate::api::*;
+use crate::daemon::server;
+
+fn schema(value: Value) -> Arc<JsonObject> {
+    Arc::new(value.as_object().cloned().unwrap_or_default())
+}
+
+pub fn tool_definitions() -> Vec<Tool> {
+    let point = json!({
+        "oneOf": [
+            {"type": "object", "properties": {"ref": {"type": "string"}}, "required": ["ref"]},
+            {"type": "object", "properties": {
+                "x": {"type": "number"}, "y": {"type": "number"},
+                "space": {"type": "string", "enum": ["px", "norm"], "default": "px"}
+            }, "required": ["x", "y"]}
+        ]
+    });
+    let action = json!({
+        "type": "object",
+        "description": "One action: {move:{target}} | {click:{target,button?,count?}} | {drag:{from,to,button?}} | {scroll:{target,dx,dy}} | {key:{chord}} | {hold:{chord,duration_ms}} | {release:{chord}} | {type:{text,delay_ms?}} | {focus:{ref}} | {press:{ref}}",
+        "properties": {
+            "move": {"type": "object", "properties": {"target": point}},
+            "click": {"type": "object", "properties": {"target": point, "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": {"type": "integer"}}},
+            "drag": {"type": "object", "properties": {"from": point, "to": point, "button": {"type": "string"}}},
+            "scroll": {"type": "object", "properties": {"target": point, "dx": {"type": "integer"}, "dy": {"type": "integer"}}},
+            "key": {"type": "object", "properties": {"chord": {"type": "array", "items": {"type": "string"}}}},
+            "hold": {"type": "object", "properties": {"chord": {"type": "array", "items": {"type": "string"}}, "duration_ms": {"type": "integer"}}},
+            "release": {"type": "object", "properties": {"chord": {"type": "array", "items": {"type": "string"}}}},
+            "type": {"type": "object", "properties": {"text": {"type": "string"}, "delay_ms": {"type": "integer"}}},
+            "focus": {"type": "object", "properties": {"ref": {"type": "string"}}},
+            "press": {"type": "object", "properties": {"ref": {"type": "string"}}}
+        }
+    });
+    let observe_schema = json!({
+        "type": "object",
+        "properties": {
+            "monitor_id": {"type": "string"},
+            "roi": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}},
+            "include_image": {"type": "boolean", "default": true},
+            "include_semantics": {"type": "boolean", "default": true},
+            "max_size": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+            "format": {"type": "string", "enum": ["png", "jpeg"], "default": "png"},
+            "text_limit": {"type": "integer"}
+        }
+    });
+    let act_schema = json!({
+        "type": "object",
+        "properties": {
+            "action": action,
+            "update": {"type": "array", "items": action, "maxItems": 12},
+            "monitor_id": {"type": "string"},
+            "return_observation": {"type": "boolean", "default": false},
+            "verify": {"type": "boolean", "default": true},
+            "stop_on_error": {"type": "boolean", "default": false}
+        }
+    });
+    let overlay_schema = json!({
+        "type": "object",
+        "properties": {
+            "shapes": {"type": "array", "items": {"type": "object"}},
+            "hover_to_clear": {"type": "boolean"},
+            "auto_clear_ms": {"type": "integer"}
+        }
+    });
+    vec![
+        Tool::new(
+            TOOL_OBSERVE,
+            "Read the screen: fresh screenshot (image block) + accessibility element table + focused element. Never acts.",
+            schema(observe_schema),
+        ),
+        Tool::new(
+            TOOL_ACT,
+            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element actions. Returns landed/observed_change per step.",
+            schema(act_schema),
+        ),
+        Tool::new(
+            TOOL_SESSION_STATUS,
+            "Daemon status: phase, capabilities, degraded reasons, displays, held inputs, recording state.",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+        Tool::new(
+            TOOL_SESSION_STOP,
+            "Release held keys/buttons and cancel the in-flight batch. Never stops the daemon.",
+            schema(json!({"type": "object", "properties": {"scope": {"type": "string"}}})),
+        ),
+        Tool::new(
+            TOOL_SESSION_RESUME,
+            "Liveness probe; returns {can_accept_actions}. Idempotent, never clears state.",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+        Tool::new(
+            TOOL_OVERLAY_ANNOTATE,
+            "Optional visual hint: shapes ([] clears); click-through, never in captures.",
+            schema(overlay_schema),
+        ),
+        Tool::new(
+            TOOL_RECORD_START,
+            "Start (or return the active) local recording of observe/act events and frames.",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+        Tool::new(
+            TOOL_RECORD_STOP,
+            "Stop the active recording; returns {id, dir, bytes, events, frames, dropped}.",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+    ]
+}
+
+/// The ready-to-paste `mcpServers.skydrive` entry.
+pub fn print_config() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "skydrive".into());
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "skydrive": {"command": exe, "args": ["mcp"]}
+        }
+    }))
+    .unwrap_or_default()
+}
+
+fn to_call_result(name: &str, reply: Reply) -> CallToolResult {
+    let mut value = reply.to_value();
+    let image = value
+        .get("image_b64")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mime = value
+        .get("image_mime")
+        .and_then(Value::as_str)
+        .unwrap_or("image/png")
+        .to_string();
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("image_b64");
+        obj.remove("image_mime");
+    }
+    if name == TOOL_OBSERVE && reply.ok {
+        let mut content = Vec::new();
+        if let Some(b64) = image {
+            content.push(Content::image(b64, mime));
+        }
+        content.push(Content::text(value.to_string()));
+        CallToolResult::success(content)
+    } else if reply.ok {
+        CallToolResult::success(vec![Content::text(value.to_string())])
+    } else {
+        CallToolResult::error(vec![Content::text(value.to_string())])
+    }
+}
+
+fn forward(name: &str, arguments: Option<JsonObject>) -> CallToolResult {
+    let args = match arguments {
+        Some(map) => Value::Object(map),
+        None => json!({}),
+    };
+    if !MCP_TOOLS.contains(&name) {
+        let err = ApiError::bad_request(format!("unknown tool: {name}"));
+        return CallToolResult::error(vec![Content::text(
+            json!({"ok": false, "error": err}).to_string(),
+        )]);
+    }
+    match server::request(name, args) {
+        Ok(reply) => to_call_result(name, reply),
+        Err(err) => CallToolResult::error(vec![Content::text(
+            json!({"ok": false, "error": err}).to_string(),
+        )]),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SkyDriveMcp;
+
+impl ServerHandler for SkyDriveMcp {
+    fn get_info(&self) -> ServerInfo {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("skydrive", VERSION))
+            .with_instructions(
+                "SkyDrive gives desktop eyes and hands: desktop_observe (screenshot + accessibility elements), desktop_act (mouse/keyboard/element actions), session_status, session_stop, session_resume, overlay_annotate, record_start, record_stop. Coordinates: screenshot pixels (§5), normalized 0-1, or element refs from the last observe.",
+            )
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+        std::future::ready(Ok(ListToolsResult::with_all_items(tool_definitions())))
+    }
+
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CallToolResult, rmcp::ErrorData>> + Send + '_ {
+        let name = request.name.to_string();
+        let arguments = request.arguments;
+        let result = tokio::task::block_in_place(move || forward(&name, arguments));
+        std::future::ready(Ok(result))
+    }
+}
+
+/// Run the stdio MCP bridge until the host closes stdin.
+pub fn run() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()?;
+    runtime.block_on(async {
+        let service = SkyDriveMcp.serve(rmcp::transport::io::stdio()).await?;
+        service.waiting().await?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
