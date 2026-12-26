@@ -6,6 +6,7 @@ pub mod config;
 pub mod coords;
 pub mod daemon;
 pub mod keys;
+pub mod log;
 pub mod mcp;
 pub mod paths;
 pub mod platform;

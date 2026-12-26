@@ -53,8 +53,29 @@ pub struct HeldChord {
     pub chord: Chord,
 }
 
+/// Shared cancellation handle so `session_stop` can cut an in-flight batch
+/// without waiting for the single-writer lock.
+#[derive(Default)]
+pub struct Control {
+    cancel: std::sync::atomic::AtomicBool,
+}
+
+impl Control {
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn reset(&self) {
+        self.cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub struct Daemon {
     pub backend: Box<dyn Backend>,
+    pub control: Arc<Control>,
     pub cfg: Config,
     pub ring: Ring,
     pub revision: u64,
@@ -86,6 +107,7 @@ impl Daemon {
         let (hud, hud_server) = Hud::new(&ui);
         let mut daemon = Self {
             backend,
+            control: Arc::new(Control::default()),
             cfg,
             ring: Ring::new(RING_CAPACITY),
             revision: 0,
@@ -191,6 +213,11 @@ impl Daemon {
     }
 
     pub fn handle(&mut self, req: Request) -> Reply {
+        if let Some(reason) = self.recorder.stop_after_fatal() {
+            crate::log::error(format!("recording closed: {reason}"));
+            self.record_degraded = Some(reason);
+            self.revision += 1;
+        }
         let args = if req.args.is_null() {
             json!({})
         } else {
@@ -298,6 +325,22 @@ impl Daemon {
                 });
             }
         }
+        let permissions = self.backend.permissions();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "skydrive".to_string());
+        let mut hints: Vec<String> = Vec::new();
+        if !permissions.screen_recording {
+            hints.push(format!(
+                "Grant Screen Recording to {exe} in System Settings > Privacy & Security > Screen & System Audio Recording (macOS 26/27: System & App Protection Override)."
+            ));
+        }
+        if !permissions.accessibility && self.backend.name() == "macos" {
+            hints.push(format!(
+                "Grant Accessibility to {exe} in System Settings > Privacy & Security > Accessibility."
+            ));
+        }
+        let permissions = self.backend.permissions();
         json!({
             "version": VERSION,
             "backend": self.backend.name(),
@@ -314,6 +357,7 @@ impl Daemon {
             "hud_visible": self.hud.is_visible(),
             "hud_reason": self.hud.state.reason,
             "measured": measured,
+            "hints": hints,
             "config_path": paths::config_path().display().to_string(),
             "recordings_dir": self.cfg.record.recordings_dir().display().to_string(),
         })
@@ -427,10 +471,24 @@ impl Daemon {
         let observation_id = format!("obs-{:06}", self.observation_counter);
         let captured_at = now_rfc3339();
 
-        let mut png_bytes: Option<Vec<u8>> = None;
+        let requested_format = args.format.to_ascii_lowercase();
+        let (format_name, mime, frame_ext) = match requested_format.as_str() {
+            "png" => ("png", "image/png", "png"),
+            "jpeg" | "jpg" => ("jpeg", "image/jpeg", "jpg"),
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported image format '{other}' (expected png or jpeg)"
+                )));
+            }
+        };
+        let mut image_bytes: Option<Vec<u8>> = None;
         if args.include_image {
-            let png = encode_png(&out_rgba, out_w, out_h)?;
-            png_bytes = Some(png);
+            let bytes = if format_name == "jpeg" {
+                crate::png_util::encode_jpeg(&out_rgba, out_w, out_h)?
+            } else {
+                encode_png(&out_rgba, out_w, out_h)?
+            };
+            image_bytes = Some(bytes);
         }
 
         // Auto-start a recording on the first observe when record.enabled = true.
@@ -452,8 +510,9 @@ impl Daemon {
             })),
         );
 
-        if let Some(png) = &png_bytes {
-            self.recorder.record_frame(&observation_id, png, "png");
+        if let Some(bytes) = &image_bytes {
+            self.recorder
+                .record_frame(&observation_id, bytes, frame_ext);
         }
 
         let image = ImageMeta {
@@ -489,17 +548,17 @@ impl Daemon {
         out.insert("captured_at".into(), json!(captured_at));
         out.insert("degraded".into(), json!(self.degraded_list(&displays)));
         out.insert("observation_id".into(), json!(observation_id));
-        out.insert("format".into(), json!("png"));
+        out.insert("format".into(), json!(format_name));
         out.insert(
             "bytes".into(),
-            json!(png_bytes.as_ref().map(|b| b.len()).unwrap_or(0)),
+            json!(image_bytes.as_ref().map(|b| b.len()).unwrap_or(0)),
         );
-        if let Some(png) = png_bytes {
+        if let Some(bytes) = image_bytes {
             out.insert(
                 "image_b64".into(),
-                json!(base64::engine::general_purpose::STANDARD.encode(png)),
+                json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
             );
-            out.insert("image_mime".into(), json!("image/png"));
+            out.insert("image_mime".into(), json!(mime));
         } else {
             out.insert("image_mime".into(), Value::Null);
         }
@@ -548,6 +607,7 @@ impl Daemon {
             ));
         }
 
+        self.control.reset();
         let displays = self.all_displays()?;
         let display = self.pick_display(&displays, args.monitor_id.as_deref())?;
         let deadline = Instant::now() + BATCH_DEADLINE;
@@ -555,6 +615,17 @@ impl Daemon {
         let mut stop = false;
 
         for (index, action) in steps.iter().enumerate() {
+            if self.control.is_cancelled() {
+                results.push(StepResult {
+                    step: index,
+                    landed: Some(false),
+                    error: Some(ApiError::new(
+                        ErrorCode::BadRequest,
+                        "cancelled by session_stop",
+                    )),
+                });
+                continue;
+            }
             if stop {
                 results.push(StepResult {
                     step: index,
@@ -794,7 +865,12 @@ impl Daemon {
                     chord: parsed.clone(),
                 });
                 if *duration_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(bounded));
+                    let mut remaining = bounded;
+                    while remaining > 0 && !self.control.is_cancelled() {
+                        let slice = remaining.min(25);
+                        std::thread::sleep(Duration::from_millis(slice));
+                        remaining -= slice;
+                    }
                     self.backend.key_up(&parsed)?;
                     self.held.retain(|h| h.label != label);
                 }
@@ -894,6 +970,9 @@ impl Daemon {
         let start = Instant::now();
         loop {
             std::thread::sleep(VERIFY_POLL);
+            if self.control.is_cancelled() {
+                return Ok(None);
+            }
             if let Some(after) = self.capture_hash(display, roi) {
                 if after != before_hash {
                     return Ok(Some(true));
@@ -946,13 +1025,35 @@ impl Daemon {
     }
 
     fn overlay_annotate(&mut self, args: OverlayArgs) -> Reply {
-        let count = args.shapes.len();
-        self.hud.annotate(args.shapes, args.auto_clear_ms);
+        let displays = self.backend.displays().unwrap_or_default();
+        let display = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+            .cloned();
+        let (mut shapes, mut skipped) = (Vec::new(), 0usize);
+        for raw in &args.shapes {
+            match parse_overlay_shape(raw, display.as_ref()) {
+                Some(shape) => shapes.push(shape),
+                None => skipped += 1,
+            }
+        }
+        let hover_to_clear = args.hover_to_clear.unwrap_or(false);
+        let count = shapes.len();
+        self.hud.set_overlay(
+            shapes,
+            args.shapes.clone(),
+            hover_to_clear,
+            args.auto_clear_ms,
+        );
         self.revision += 1;
         Reply::ok(json!({
             "shapes": count,
+            "skipped": skipped,
+            "hover_to_clear": hover_to_clear,
+            "auto_clear_ms": args.auto_clear_ms,
             "applied": self.hud.is_visible(),
-            "note": if self.hud.is_visible() { Value::Null } else { json!("hud not visible; shapes stored only") },
+            "note": if self.hud.is_visible() { Value::Null } else { json!("hud is disabled; shapes stored only") },
         }))
     }
 
@@ -962,6 +1063,7 @@ impl Daemon {
         match self.recorder.start() {
             Ok(started) => {
                 self.record_degraded = None;
+                crate::log::info(format!("recording started: {}", started.dir.display()));
                 self.emit(
                     FactKind::RecordStart,
                     Some(started.id.clone()),
@@ -1034,14 +1136,20 @@ impl Daemon {
             None,
         );
         match self.recorder.stop(meta) {
-            Ok(summary) => Reply::ok(json!({
-                "id": summary.id,
-                "dir": summary.dir,
-                "bytes": summary.bytes,
-                "events": summary.events,
-                "frames": summary.frames,
-                "dropped": summary.dropped,
-            })),
+            Ok(summary) => {
+                crate::log::info(format!(
+                    "recording stopped: {} events={} frames={} dropped={}",
+                    summary.id, summary.events, summary.frames, summary.dropped
+                ));
+                Reply::ok(json!({
+                    "id": summary.id,
+                    "dir": summary.dir,
+                    "bytes": summary.bytes,
+                    "events": summary.events,
+                    "frames": summary.frames,
+                    "dropped": summary.dropped,
+                }))
+            }
             Err(e) => Reply::err(e),
         }
     }
@@ -1066,6 +1174,71 @@ impl Daemon {
         }
         self.emit(FactKind::StopFinal, None, None, None, None, None);
     }
+}
+
+/// Parse one overlay shape: coordinates are primary-monitor screenshot pixels, or
+/// normalized (`"space":"norm"`) relative to that monitor.
+fn parse_overlay_shape(
+    raw: &Value,
+    display: Option<&DisplayInfo>,
+) -> Option<crate::daemon::hud::OverlayShape> {
+    use crate::daemon::hud::OverlayShape;
+    let normalized = raw.get("space").and_then(Value::as_str) == Some("norm");
+    let (width_px, height_px, scale, origin_x, origin_y) = match display {
+        Some(d) => (
+            d.width as f64,
+            d.height as f64,
+            d.scale,
+            d.origin_x,
+            d.origin_y,
+        ),
+        None => (1000.0, 1000.0, 1.0, 0.0, 0.0),
+    };
+    let to_global = |x: f64, y: f64| -> (f64, f64) {
+        let (px, py) = if normalized {
+            (x * width_px, y * height_px)
+        } else {
+            (x, y)
+        };
+        (origin_x + px / scale, origin_y + py / scale)
+    };
+    let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
+
+    if let Some(circle) = raw.get("circle") {
+        let x = number(circle, "x")?;
+        let y = number(circle, "y")?;
+        let r = number(circle, "r")?;
+        let (gx, gy) = to_global(x, y);
+        let gr = if normalized { r * width_px } else { r } / scale;
+        return Some(OverlayShape::Circle {
+            x: gx,
+            y: gy,
+            r: gr,
+        });
+    }
+    if let Some(b) = raw.get("box") {
+        let x = number(b, "x")?;
+        let y = number(b, "y")?;
+        let w = number(b, "width").or_else(|| number(b, "w"))?;
+        let h = number(b, "height").or_else(|| number(b, "h"))?;
+        let (gx, gy) = to_global(x, y);
+        let gw = if normalized { w * width_px } else { w } / scale;
+        let gh = if normalized { h * height_px } else { h } / scale;
+        return Some(OverlayShape::Box {
+            x: gx,
+            y: gy,
+            w: gw,
+            h: gh,
+        });
+    }
+    if let Some(a) = raw.get("arrow") {
+        let from = a.get("from")?;
+        let to = a.get("to")?;
+        let from = to_global(number(from, "x")?, number(from, "y")?);
+        let to = to_global(number(to, "x")?, number(to, "y")?);
+        return Some(OverlayShape::Arrow { from, to });
+    }
+    None
 }
 
 fn region_roi(display: &DisplayInfo, cx: f64, cy: f64, w: f64, h: f64) -> Roi {

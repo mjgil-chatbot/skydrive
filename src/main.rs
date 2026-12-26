@@ -60,6 +60,9 @@ enum Commands {
         /// Downscale cap as WxH
         #[arg(long)]
         max_size: Option<String>,
+        /// Image format: png (default) or jpeg
+        #[arg(long, default_value = "png")]
+        format: String,
     },
     /// One-shot action: JSON action object or {"action":...}/{"update":[...]}
     Act {
@@ -158,6 +161,20 @@ enum RecordCmd {
 
 fn main() {
     let cli = Cli::parse();
+    // `daemon start --log <spec>` must take effect before the logger is initialized.
+    if let Commands::Daemon {
+        cmd: DaemonCmd::Start {
+            log: Some(spec), ..
+        },
+    } = &cli.command
+    {
+        // SAFETY: single-threaded CLI argument handling before any threads spawn.
+        unsafe {
+            std::env::set_var("SKYDRIVE_LOG", spec);
+        }
+    }
+    let cfg = Config::load().unwrap_or_default();
+    skydrive::log::init(&skydrive::log::effective_spec(&cfg.runtime.log));
     let code = match run(cli) {
         Ok(code) => code,
         Err(err) => {
@@ -190,11 +207,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             no_image,
             no_semantics,
             max_size,
+            format,
         } => {
             let mut args = ObserveArgs {
                 monitor_id: monitor,
                 include_image: !no_image || out.is_some(),
                 include_semantics: !no_semantics,
+                format,
                 ..ObserveArgs::default()
             };
             if let Some(raw) = roi {
@@ -529,6 +548,14 @@ fn run_daemon(cmd: DaemonCmd) -> anyhow::Result<i32> {
             } else {
                 println!("wrote {}", path.display());
                 println!("{content}");
+            }
+            if cfg!(target_os = "macos") {
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "skydrive".into());
+                eprintln!(
+                    "Grant Screen Recording and Accessibility to {exe} in System Settings > Privacy & Security (macOS 26/27: System & App Protection Override for Accessibility)."
+                );
             }
             Ok(0)
         }

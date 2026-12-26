@@ -18,7 +18,7 @@ no LLM, no speech, no network. Full contract: [`SPEC.md`](../../SPEC.md).
 | `session_status` | Phase, capabilities, `degraded` reasons, displays, `held_inputs`, recording state. |
 | `session_stop` | Releases held keys/buttons and cancels the in-flight batch. **Never stops the daemon.** |
 | `session_resume` | Liveness probe → `{can_accept_actions}`. |
-| `overlay_annotate` | Optional visual hint; click-through, never in captures. |
+| `overlay_annotate` | Draws click-through circle/box/arrow hints on the primary display (`auto_clear_ms`, `hover_to_clear`, `[]` clears); never in captures. |
 | `record_start` / `record_stop` | Local recording of observations/actions (frames + `events.jsonl`). |
 
 The daemon is **ready to use** and never auto-stops: there is exactly one stop path,

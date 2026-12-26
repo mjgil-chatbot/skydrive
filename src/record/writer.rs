@@ -24,6 +24,19 @@ struct Stats {
     dropped: AtomicU64,
     bytes: AtomicU64,
     recording_seq: AtomicU64,
+    fatal: std::sync::Mutex<Option<String>>,
+}
+
+impl Stats {
+    fn set_fatal(&self, reason: impl Into<String>) {
+        let mut guard = self.fatal.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(reason.into());
+        }
+    }
+    fn fatal(&self) -> Option<String> {
+        self.fatal.lock().unwrap().clone()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -228,6 +241,31 @@ impl Recorder {
         }
     }
 
+    /// A disk-full/unwritable failure reported by the writer thread.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.active.as_ref().and_then(|a| a.stats.fatal())
+    }
+
+    /// Close the active recording (if any) after a fatal write error. Returns the reason.
+    pub fn stop_after_fatal(&mut self) -> Option<String> {
+        let reason = self.fatal_error()?;
+        let meta = RecordingMeta {
+            version: 1,
+            started_at: self
+                .active
+                .as_ref()
+                .map(|a| a.started_at.clone())
+                .unwrap_or_default(),
+            ended_at: None,
+            monitors: Vec::new(),
+            capabilities: None,
+            skydrive_version: crate::api::VERSION.to_string(),
+            ..RecordingMeta::default()
+        };
+        let _ = self.stop(meta);
+        Some(reason)
+    }
+
     pub fn status_json(&self) -> Value {
         match &self.active {
             Some(active) => {
@@ -295,6 +333,8 @@ impl Recorder {
                 dropped: active.stats.dropped.load(Ordering::SeqCst),
             },
         };
+        // Keep the recordings ring bounded after every closed recording.
+        prune_oldest(&self.cfg.recordings_dir(), self.cfg.max_bytes);
         Ok(summary)
     }
 }
@@ -317,7 +357,10 @@ fn writer_loop(
     let events_path = dir.join("events.jsonl");
     let mut events_file = match File::create(&events_path) {
         Ok(f) => Some(BufWriter::new(f)),
-        Err(_) => None,
+        Err(e) => {
+            stats.set_fatal(format!("cannot create events.jsonl: {e}"));
+            None
+        }
     };
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -325,11 +368,12 @@ fn writer_loop(
                 if let Some(file) = events_file.as_mut() {
                     if let Ok(mut line) = serde_json::to_string(&fact) {
                         line.push('\n');
-                        if file.write_all(line.as_bytes()).is_ok() && file.flush().is_ok() {
+                        if let Err(e) = file.write_all(line.as_bytes()).and_then(|_| file.flush()) {
+                            stats.dropped.fetch_add(1, Ordering::SeqCst);
+                            stats.set_fatal(format!("events.jsonl write failed: {e}"));
+                        } else {
                             stats.events.fetch_add(1, Ordering::SeqCst);
                             stats.bytes.fetch_add(line.len() as u64, Ordering::SeqCst);
-                        } else {
-                            stats.dropped.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                 }
@@ -348,8 +392,16 @@ fn writer_loop(
                         stats.frames.fetch_add(1, Ordering::SeqCst);
                         stats.bytes.fetch_add(bytes.len() as u64, Ordering::SeqCst);
                     }
-                    Err(_) => {
+                    Err(e) => {
                         stats.dropped.fetch_add(1, Ordering::SeqCst);
+                        let disk_full = e.raw_os_error() == Some(28)
+                            || matches!(
+                                e.kind(),
+                                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                            );
+                        if disk_full {
+                            stats.set_fatal(format!("frame write failed (disk full): {e}"));
+                        }
                     }
                 }
             }

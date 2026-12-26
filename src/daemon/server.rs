@@ -18,7 +18,7 @@ use tokio::net::{UnixListener, UnixStream as AsyncUnixStream};
 use tokio::sync::Notify;
 
 use crate::api::*;
-use crate::daemon::Daemon;
+use crate::daemon::{Control, Daemon};
 use crate::paths;
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(40);
@@ -98,7 +98,10 @@ pub fn spawn_daemon() -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot spawn daemon: {e}"))?;
+        .map_err(|e| {
+            crate::log::error(format!("cannot spawn daemon: {e}"));
+            format!("cannot spawn daemon: {e}")
+        })?;
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline {
         if is_running() {
@@ -172,9 +175,13 @@ pub fn run_foreground() -> anyhow::Result<()> {
         let _ = fs::remove_file(&sock_path);
     }
     let cfg = crate::config::Config::load().unwrap_or_default();
+    crate::log::init(&crate::log::effective_spec(&cfg.runtime.log));
+    let control = Arc::new(Control::default());
     let (mut daemon_value, hud_server) = Daemon::new(cfg);
+    daemon_value.control = control.clone();
     daemon_value.socket_path = sock_path.display().to_string();
     let hud_text = daemon_value.hud.text_slot();
+    let hud_overlay = daemon_value.hud.overlay_slot();
     let daemon = Arc::new(Mutex::new(daemon_value));
     let _ = fs::write(paths::pid_path(), format!("{}\n", std::process::id()));
 
@@ -186,27 +193,34 @@ pub fn run_foreground() -> anyhow::Result<()> {
     // The overlay (if any) lives on the main thread; pump it here while the worker
     // runs the socket loop.
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::log::info(format!(
+        "daemon serving socket {} pid={}",
+        sock_path.display(),
+        std::process::id()
+    ));
 
     let worker = {
         let daemon = daemon.clone();
         let shutdown = shutdown.clone();
         let stop_flag = stop_flag.clone();
         let worker_sock = sock_path.clone();
+        let control = control.clone();
         std::thread::Builder::new()
             .name("skydrive-daemon".into())
             .spawn(move || -> anyhow::Result<()> {
-                let result = run_socket_loop(daemon, worker_sock, shutdown);
+                let result = run_socket_loop(daemon, worker_sock, shutdown, control);
                 stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 result
             })?
     };
 
-    crate::daemon::hud::wait_with_hud(hud_server, hud_text, stop_flag);
+    crate::daemon::hud::wait_with_hud(hud_server, hud_text, hud_overlay, stop_flag);
     let result = worker
         .join()
         .map_err(|_| anyhow::anyhow!("daemon worker thread panicked"))?;
 
     // Clean shutdown path (only reached through stop --final).
+    crate::log::info("daemon stopping (stop --final)");
     {
         let mut guard = daemon.lock().unwrap();
         guard.finalize();
@@ -221,37 +235,39 @@ fn run_socket_loop(
     daemon: Arc<Mutex<Daemon>>,
     sock_path: std::path::PathBuf,
     shutdown: Arc<Notify>,
+    control: Arc<Control>,
 ) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-            let listener = UnixListener::bind(&sock_path)?;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _addr)) => {
-                                let daemon = daemon.clone();
-                                let shutdown = shutdown.clone();
-                                tokio::spawn(async move {
-                                    let _ = handle_connection(stream, daemon, shutdown).await;
-                                });
-                            }
-                            Err(e) => {
-                                eprintln!("accept failed: {e}");
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
+        let listener = UnixListener::bind(&sock_path)?;
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _addr)) => {
+                            let daemon = daemon.clone();
+                            let shutdown = shutdown.clone();
+                            let control = control.clone();
+                            tokio::spawn(async move {
+                                let _ = handle_connection(stream, daemon, shutdown, control).await;
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("accept failed: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
-                    _ = shutdown.notified() => {
-                        break;
-                    }
+                }
+                _ = shutdown.notified() => {
+                    break;
                 }
             }
-            Ok(())
-        })
+        }
+        Ok(())
+    })
 }
 
 fn guard_records_dir(daemon: &Arc<Mutex<Daemon>>) -> std::path::PathBuf {
@@ -262,6 +278,7 @@ async fn handle_connection(
     stream: AsyncUnixStream,
     daemon: Arc<Mutex<Daemon>>,
     shutdown: Arc<Notify>,
+    control: Arc<Control>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -278,6 +295,10 @@ async fn handle_connection(
         let parsed: Result<Request, _> = serde_json::from_str(&line);
         let reply = match parsed {
             Ok(request) => {
+                if request.tool == TOOL_SESSION_STOP {
+                    // Cut an in-flight desktop_act batch before waiting for the lock.
+                    control.request_cancel();
+                }
                 let daemon_clone = daemon.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let mut guard = daemon_clone.lock().unwrap();

@@ -733,3 +733,179 @@ fn mcp_print_config_emits_mcp_servers_entry() {
     );
     assert_eq!(v["mcpServers"]["skydrive"]["args"], json!(["mcp"]));
 }
+
+#[test]
+fn observe_jpeg_format_encodes_jpeg_and_rejects_unknown_format() {
+    let h = Harness::new();
+    h.start_daemon();
+    let out_path = h.path("shot.jpg");
+    let v = h.run_json(&[
+        "observe",
+        "--json",
+        "--format",
+        "jpeg",
+        "--out",
+        out_path.to_str().unwrap(),
+    ]);
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["format"], json!("jpeg"));
+    let bytes = std::fs::read(&out_path).unwrap();
+    assert_eq!(&bytes[..2], &[0xFF, 0xD8], "JPEG SOI marker");
+    assert!(
+        bytes.len() < 400_000,
+        "jpeg should be much smaller than png"
+    );
+
+    let bad = h.run_json(&["observe", "--json", "--format", "webp"]);
+    assert_eq!(bad["ok"], json!(false));
+    assert_eq!(bad["error"]["code"], json!("bad_request"));
+}
+
+#[test]
+fn overlay_annotate_parses_shapes_and_skips_unknown_ones() {
+    let h = Harness::new();
+    h.start_daemon();
+    let reply = send_raw(
+        &h,
+        "overlay_annotate",
+        json!({
+            "shapes": [
+                {"circle": {"x": 100, "y": 100, "r": 20}},
+                {"box": {"x": 10, "y": 20, "width": 30, "height": 40}},
+                {"arrow": {"from": {"x": 1, "y": 2}, "to": {"x": 30, "y": 40}}},
+                {"triangle": {"x": 1, "y": 2}},
+                {"circle": {"x": 1, "y": 1}}
+            ],
+            "hover_to_clear": true,
+            "auto_clear_ms": 1200
+        }),
+    );
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["shapes"], json!(3));
+    assert_eq!(reply["skipped"], json!(2));
+    assert_eq!(reply["hover_to_clear"], json!(true));
+    assert_eq!(reply["auto_clear_ms"], json!(1200));
+    // Fake backend disables the HUD, so nothing is drawn but the call still succeeds.
+    assert_eq!(reply["applied"], json!(false));
+
+    // Clearing with an empty list is always accepted.
+    let cleared = send_raw(&h, "overlay_annotate", json!({"shapes": []}));
+    assert_eq!(cleared["ok"], json!(true));
+    assert_eq!(cleared["shapes"], json!(0));
+}
+
+#[test]
+fn session_stop_cancels_an_in_flight_batch() {
+    let h = Harness::new();
+    h.start_daemon();
+    let steps = json!([
+        {"hold": {"chord": ["ctrl"], "duration_ms": 900}},
+        {"hold": {"chord": ["shift"], "duration_ms": 900}},
+        {"hold": {"chord": ["alt"], "duration_ms": 900}}
+    ]);
+    let arg = json!({"update": steps, "verify": false}).to_string();
+    let start = std::time::Instant::now();
+    let handle = std::thread::spawn({
+        let bin = h.bin.clone();
+        let home = h.dir.path().to_path_buf();
+        move || {
+            let out = std::process::Command::new(bin)
+                .args(["act", &arg])
+                .env("SKYDRIVE_HOME", &home)
+                .env("SKYDRIVE_BACKEND", "fake")
+                .env("SKYDRIVE_NO_AUTOSTART", "1")
+                .output()
+                .expect("act");
+            serde_json::from_slice::<Value>(&out.stdout).expect("json")
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let stop = send_raw(&h, "session_stop", json!({}));
+    let reply = handle.join().expect("join act");
+    let elapsed = start.elapsed();
+
+    assert_eq!(stop["ok"], json!(true));
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "batch should have been cut short, took {elapsed:?}"
+    );
+    assert_eq!(reply["ok"], json!(true));
+    let results = reply["results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r["error"]["message"] == json!("cancelled by session_stop")),
+        "results: {results:?}"
+    );
+    let status = h.run_json(&["daemon", "status"]);
+    assert_eq!(status["running"], json!(true));
+    assert_eq!(status["held_inputs"], json!([]));
+}
+
+#[test]
+fn runtime_log_file_receives_daemon_lines() {
+    let h = Harness::new();
+    let log_path = h.path("skydrive.log");
+    h.write_config(&format!(
+        "[runtime]\nlog = \"file:{}\"\n",
+        log_path.display()
+    ));
+    h.start_daemon();
+    h.run_json(&["observe", "--json"]);
+    // Flush a line through the daemon, then stop cleanly.
+    let _ = h.run_json(&["record", "start"]);
+    let _ = h.run_json(&["record", "stop"]);
+    h.stop_final();
+    let text = std::fs::read_to_string(&log_path).expect("log file");
+    assert!(text.contains("daemon serving socket"), "log: {text}");
+    assert!(text.contains("recording started"), "log: {text}");
+    assert!(text.contains("recording stopped"), "log: {text}");
+    assert!(text.contains("daemon stopping"), "log: {text}");
+}
+
+#[test]
+fn unwritable_record_dir_is_reported_as_degraded() {
+    let h = Harness::new();
+    // Point record.dir at a regular file so creating the recording directory fails.
+    let blocker = h.path("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    h.write_config(&format!("[record]\ndir = \"{}\"\n", blocker.display()));
+    h.start_daemon();
+    let reply = h.run_json(&["record", "start"]);
+    assert_eq!(reply["ok"], json!(false));
+    let status = h.run_json(&["daemon", "status"]);
+    assert_eq!(status["running"], json!(true));
+    assert!(
+        status["degraded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap().starts_with("record:")),
+        "degraded: {}",
+        status["degraded"]
+    );
+}
+
+#[test]
+fn doctor_includes_permission_hints_when_capture_is_missing() {
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_NO_CAPTURE", "1");
+    h.start_daemon();
+    let v = h.run_json(&["doctor", "--json"]);
+    let hints = v["hints"].as_array().unwrap();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.as_str().unwrap().contains("Screen Recording")),
+        "hints: {hints:?}"
+    );
+    assert_eq!(v["permissions"]["screen_recording"], json!(false));
+}
+
+#[test]
+fn doctor_has_no_capture_hint_when_permitted() {
+    let h = Harness::new();
+    h.start_daemon();
+    let v = h.run_json(&["doctor", "--json"]);
+    assert_eq!(v["permissions"]["screen_recording"], json!(true));
+    assert_eq!(v["hints"].as_array().unwrap().len(), 0);
+}
