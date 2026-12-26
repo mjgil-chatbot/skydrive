@@ -17,6 +17,31 @@ scripts/install.sh                    # cargo build --release + atomic install +
 python3 /path/to/rust-chatbot/scripts/setup-mcp.py  # fans out to .mcp.json, Codex and Agy sidecars
 ```
 
+### macOS permissions & launchd (so skydrive shows up in System Settings)
+
+TCC attributes requests to the *responsible process*: a daemon spawned from a shell
+inherits that shell's app identity (e.g. Rust Chatbot.app), so grants made to `skydrive`
+would not apply. `scripts/install.sh` therefore installs the LaunchAgent
+(`skydrive daemon install` → `launchctl bootstrap gui/$UID …`) and the daemon runs as its
+own launchd job with identity `com.rustchatbot.skydrive`.
+
+With the daemon running under launchd:
+
+* `skydrive permissions request` calls `CGRequestScreenCaptureAccess()` and
+  `AXIsProcessTrustedWithOptions(prompt=true)` from the daemon itself — macOS opens
+  System Settings and adds **skydrive** to *Screen & System Audio Recording* and
+  *Accessibility*. The daemon also does this automatically once per installed binary
+  when a permission is missing (marker: `~/Library/Application Support/skydrive/permissions_prompted`).
+* `skydrive permissions status --json` reports the current grants and remediation hints
+  without prompting (`doctor --json` also includes them).
+* The LaunchAgent uses `KeepAlive` = `SuccessfulExit: false`: a crash or `kill -9`
+  restarts the daemon automatically, while `skydrive daemon stop --final` (clean exit 0)
+  unloads the job and stays stopped until the next tool call bootstraps it again.
+
+Verified live on macOS 27: after approving the prompt, `tccd` logs show
+`identifier=com.rustchatbot.skydrive … binary_path=$HOME/.local/bin/skydrive`
+with `responsiblePID[daemon]`, and both permissions flip to `true` for the daemon.
+
 ### macOS signing (keeps System Settings grants)
 
 macOS TCC grants (Screen Recording, Accessibility) are tied to the binary's code
@@ -53,6 +78,9 @@ in a rust-chatbot checkout's `skills/registry.json`).
 ## Run
 
 ```sh
+skydrive daemon install          # write + load the LaunchAgent (own TCC identity)
+skydrive permissions request     # pop System Settings prompts so skydrive is listed
+skydrive permissions status --json
 skydrive daemon start            # idempotent; the MCP bridge also auto-starts it
 skydrive daemon status --json
 skydrive observe --json --out /tmp/shot.png
@@ -159,19 +187,26 @@ fake backend: daemon lifecycle, observe/act batches, JPEG/PNG observation, ref d
 held inputs, per-step timeout, `session_stop` batch cancellation, overlay shape parsing
 and monitor targeting, event ring, recording/replay (including unclean recordings,
 redaction, unwritable-dir degraded, `--speed` pacing), log file output, MCP stdio
-handshake with image content, `kill -9` recovery, `no_display`, `capture_denied` and
-doctor permission hints + measured CPU/RSS.
+handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`,
+`permissions request/status`, LaunchAgent unit install, and doctor permission hints +
+measured CPU/RSS.
 
-## Measured (macOS 27, M2, real backend, HUD on)
+## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
+
+Live-verified end to end: both permissions granted under the launchd identity;
+`desktop_observe` returns a 2940×1912 PNG (~1.6–2.4 MB) plus 94–113 AX elements of the
+focused window; ROI crops, `format: "jpeg"` (350 KB), recording/replay, overlay shapes,
+`stop --final` (stays stopped), auto-start on the next tool call, and launchd restart
+after `kill -9` all work.
 
 `skydrive doctor --json` → `measured`:
 
 | Metric | Value |
 |---|---|
-| idle CPU (500 ms sample) | 0.01–0.22 % (0.0 % with `hud = false`) |
-| peak RSS | 42.5 MB with HUD, 12 MB with `hud = false` |
+| capture (2940×1912, ScreenCaptureKit) | 67–117 ms (spec target ≤30 ms at 1080p; retina 5.6 MP) |
+| idle CPU (500 ms sample) | 0.01–0.35 % (0.0 % with `hud = false`) |
+| peak RSS | ~121 MB while capturing (22.5 MB RGBA frame copies), ~42 MB idle with HUD, 12 MB with `hud = false` |
 | binary size (release, stripped) | ~3.1 MB |
-| capture / observe latency | reported by `doctor.measured.capture_ms` once Screen Recording is granted |
 
 ## Known limitations (v0.1.0)
 
@@ -179,9 +214,15 @@ doctor permission hints + measured CPU/RSS.
   the element table; capture and XTest input work).
 * Wayland capture via the ScreenCast portal is not implemented — a Wayland session
   without X11 reports `no_display` (and `act` returns typed `input_unavailable`).
+* Capture latency (~67–117 ms at 2940×1912) and peak RSS during capture (~121 MB) exceed
+  the nominal §19 budgets (30 ms at 1080p, 60 MB): the ScreenCaptureKit round-trip and
+  per-frame RGBA/PNG buffers dominate. A streaming `SCStream` capture path is the
+  remaining optimization.
+* `focused` is reported only when an element exposes `AXFocused`; many apps focus a
+  sub-element outside the bounded walk, so it can be `null` (the element table is intact).
 * Live macOS capture/AX semantics require Screen Recording + Accessibility granted to the
-  signed `skydrive` binary; `skydrive doctor --json` prints the exact remediation hints.
-  The daemon runs degraded (never exits) until then.
+  signed `skydrive` binary via System Settings (`skydrive permissions request`). Missing
+  grants keep the daemon degraded (never exits).
 * The macOS HUD is a menu-bar status item created on the process main thread (verified
   live: `hud_visible: true`); if creation fails the daemon reports `hud:<reason>` in
   `degraded` and keeps running.

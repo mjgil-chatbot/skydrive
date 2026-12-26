@@ -48,8 +48,20 @@ mv -f "$TMP" "$DEST"
 echo "Installed $DEST"
 
 if [ "$(uname -s)" = "Darwin" ] && [ "${SKYDRIVE_SKIP_RESTART:-0}" != "1" ]; then
-    if "$DEST" daemon status 2>/dev/null | grep -q '"running": true'; then
-        "$DEST" daemon stop --final >/dev/null || true
-        "$DEST" daemon start
+    "$DEST" daemon stop --final >/dev/null 2>&1 || true
+    # Install + load the LaunchAgent so the daemon runs with its own launchd/TCC identity
+    # (this is what puts "skydrive" in System Settings instead of the invoking shell).
+    "$DEST" daemon install >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+        "$DEST" daemon status 2>/dev/null | grep -q '"running": true' && break
+        sleep 0.2
+    done
+    if [ "${SKYDRIVE_SKIP_PERMISSIONS:-0}" != "1" ]; then
+        # Pops the Screen Recording + Accessibility prompts once so skydrive is listed
+        # in System Settings; approving them is up to the user.
+        "$DEST" permissions request --json >/dev/null 2>&1 || true
+        echo "Requested macOS permissions (approve skydrive in System Settings if prompted)."
     fi
+elif [ "$(uname -s)" != "Darwin" ]; then
+    "$DEST" daemon start || true
 fi

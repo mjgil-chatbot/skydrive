@@ -266,6 +266,7 @@ impl Daemon {
             }
             OP_RECORD_STATUS => Reply::from_value(self.recorder.status_json()),
             OP_DOCTOR => Reply::ok(self.doctor()),
+            OP_REQUEST_PERMISSIONS => Reply::ok(self.request_permissions()),
             OP_STOP_FINAL => {
                 self.stop_final = true;
                 Reply::ok(json!({"stopping": true}))
@@ -307,6 +308,61 @@ impl Daemon {
         })
     }
 
+    fn permission_hints(&self) -> Vec<String> {
+        let perms = self.backend.permissions();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "skydrive".to_string());
+        let mut hints: Vec<String> = Vec::new();
+        if !perms.screen_recording {
+            hints.push(format!(
+                "Grant Screen Recording to {exe} in System Settings > Privacy & Security > Screen & System Audio Recording (macOS 26/27: System & App Protection Override)."
+            ));
+        }
+        if !perms.accessibility && self.backend.name() == "macos" {
+            hints.push(format!(
+                "Grant Accessibility to {exe} in System Settings > Privacy & Security > Accessibility."
+            ));
+        }
+        hints
+    }
+
+    /// `__request_permissions`: pop the OS prompts so the daemon is listed in System
+    /// Settings, then report the resulting state.
+    fn request_permissions(&mut self) -> Value {
+        let perms = self.backend.request_permissions();
+        write_permission_marker();
+        self.revision += 1;
+        json!({
+            "permissions": {
+                "screen_recording": perms.screen_recording,
+                "accessibility": perms.accessibility,
+            },
+            "prompted": true,
+            "hints": self.permission_hints(),
+            "note": "Approve skydrive in the system dialogs / System Settings; the daemon keeps running either way.",
+        })
+    }
+
+    /// On daemon start, ask once per install for missing macOS permissions so the
+    /// daemon shows up in System Settings without blocking anything.
+    pub fn maybe_prompt_permissions(&mut self) -> bool {
+        let perms = self.backend.permissions();
+        let macos = self.backend.name() == "macos";
+        if perms.screen_recording && (!macos || perms.accessibility) {
+            return false;
+        }
+        let marker = paths::support_dir().join("permissions_prompted");
+        let stamp = binary_stamp();
+        if std::fs::read_to_string(&marker).ok().as_deref() == Some(stamp.as_str()) {
+            return false;
+        }
+        self.backend.request_permissions();
+        let _ = std::fs::write(&marker, stamp);
+        crate::log::info("requested macOS permissions (Screen Recording + Accessibility)");
+        true
+    }
+
     fn doctor(&self) -> Value {
         let displays = self.backend.displays().unwrap_or_default();
         let perms = self.backend.permissions();
@@ -342,22 +398,7 @@ impl Daemon {
                 json!((peak * 100.0).round() / 100.0),
             );
         }
-
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "skydrive".to_string());
-        let mut hints: Vec<String> = Vec::new();
-        if !perms.screen_recording {
-            hints.push(format!(
-                "Grant Screen Recording to {exe} in System Settings > Privacy & Security > Screen & System Audio Recording (macOS 26/27: System & App Protection Override)."
-            ));
-        }
-        if !perms.accessibility && self.backend.name() == "macos" {
-            hints.push(format!(
-                "Grant Accessibility to {exe} in System Settings > Privacy & Security > Accessibility."
-            ));
-        }
-
+        let hints = self.permission_hints();
         json!({
             "version": VERSION,
             "backend": self.backend.name(),
@@ -415,70 +456,77 @@ impl Daemon {
             None => (frame, None),
         };
 
-        let (out_rgba, out_w, out_h) = match args.max_size {
-            Some([mw, mh]) => downscale_rgba(
+        // Avoid copying the full frame when no downscale is requested.
+        let downscaled: Option<(Vec<u8>, u32, u32)> = args.max_size.map(|[mw, mh]| {
+            crate::coords::downscale_rgba(
                 &source_frame.rgba,
                 source_frame.width,
                 source_frame.height,
                 mw,
                 mh,
-            ),
-            None => (
-                source_frame.rgba.clone(),
-                source_frame.width,
-                source_frame.height,
-            ),
+            )
+        });
+        let (out_rgba, out_w, out_h): (&[u8], u32, u32) = match &downscaled {
+            Some((rgba, w, h)) => (rgba.as_slice(), *w, *h),
+            None => (&source_frame.rgba, source_frame.width, source_frame.height),
         };
 
         let mut elements: Vec<ElementOut> = Vec::new();
         let mut focused: Option<FocusedOut> = None;
         let mut stored: HashMap<String, StoredElement> = HashMap::new();
 
+        let mut semantics_error: Option<String> = None;
         if args.include_semantics && self.backend.capabilities().semantics {
-            if let Ok(raw_elements) = self.backend.active_window_elements() {
-                for (index, raw) in raw_elements.into_iter().enumerate() {
-                    let reference = format!("e{}", index + 1);
-                    let (px, py) = global_points_to_px(raw.frame[0], raw.frame[1], &display.out());
-                    let (sx, sy) = (raw.frame[2] * display.scale, raw.frame[3] * display.scale);
-                    let frame_px = [px, py, sx, sy];
-                    let mut title = raw.title.clone();
-                    let mut value = raw.value.clone();
-                    if let Some(limit) = args.text_limit {
-                        title = truncate_chars(&title, limit as usize);
-                        value = value.map(|v| truncate_chars(&v, limit as usize));
-                    }
-                    let shown_value = if raw.secure { None } else { value.clone() };
-                    if raw.focused {
-                        focused = Some(FocusedOut {
+            match self.backend.active_window_elements() {
+                Err(e) => {
+                    semantics_error = Some(format!("semantics:{}", e.code.as_str()));
+                }
+                Ok(raw_elements) => {
+                    for (index, raw) in raw_elements.into_iter().enumerate() {
+                        let reference = format!("e{}", index + 1);
+                        let (px, py) =
+                            global_points_to_px(raw.frame[0], raw.frame[1], &display.out());
+                        let (sx, sy) = (raw.frame[2] * display.scale, raw.frame[3] * display.scale);
+                        let frame_px = [px, py, sx, sy];
+                        let mut title = raw.title.clone();
+                        let mut value = raw.value.clone();
+                        if let Some(limit) = args.text_limit {
+                            title = truncate_chars(&title, limit as usize);
+                            value = value.map(|v| truncate_chars(&v, limit as usize));
+                        }
+                        let shown_value = if raw.secure { None } else { value.clone() };
+                        if raw.focused {
+                            focused = Some(FocusedOut {
+                                reference: reference.clone(),
+                                role: raw.role.clone(),
+                                value: shown_value.clone().unwrap_or_default(),
+                                secure: raw.secure,
+                            });
+                        }
+                        elements.push(ElementOut {
                             reference: reference.clone(),
                             role: raw.role.clone(),
-                            value: shown_value.clone().unwrap_or_default(),
-                            secure: raw.secure,
-                        });
-                    }
-                    elements.push(ElementOut {
-                        reference: reference.clone(),
-                        role: raw.role.clone(),
-                        title: title.clone(),
-                        frame: frame_px,
-                        enabled: raw.enabled,
-                        value: shown_value,
-                        secure: if raw.secure { Some(true) } else { None },
-                    });
-                    stored.insert(
-                        reference,
-                        StoredElement {
-                            handle: raw.handle,
-                            role: raw.role,
-                            title,
-                            frame_pt: raw.frame,
-                            frame_px,
-                            monitor_id: display.monitor_id.clone(),
+                            title: title.clone(),
+                            frame: frame_px,
                             enabled: raw.enabled,
-                            value,
-                            secure: raw.secure,
-                        },
-                    );
+                            value: shown_value,
+                            secure: if raw.secure { Some(true) } else { None },
+                        });
+                        stored.insert(
+                            reference,
+                            StoredElement {
+                                handle: raw.handle,
+                                role: raw.role,
+                                title,
+                                frame_pt: raw.frame,
+                                frame_px,
+                                monitor_id: display.monitor_id.clone(),
+                                enabled: raw.enabled,
+                                value,
+                                secure: raw.secure,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -501,9 +549,9 @@ impl Daemon {
         let mut image_bytes: Option<Vec<u8>> = None;
         if args.include_image {
             let bytes = if format_name == "jpeg" {
-                crate::png_util::encode_jpeg(&out_rgba, out_w, out_h)?
+                crate::png_util::encode_jpeg(out_rgba, out_w, out_h)?
             } else {
-                encode_png(&out_rgba, out_w, out_h)?
+                encode_png(out_rgba, out_w, out_h)?
             };
             image_bytes = Some(bytes);
         }
@@ -563,7 +611,11 @@ impl Daemon {
             },
         );
         out.insert("captured_at".into(), json!(captured_at));
-        out.insert("degraded".into(), json!(self.degraded_list(&displays)));
+        let mut degraded = self.degraded_list(&displays);
+        if let Some(err) = &semantics_error {
+            degraded.push(err.clone());
+        }
+        out.insert("degraded".into(), json!(degraded));
         out.insert("observation_id".into(), json!(observation_id));
         out.insert("format".into(), json!(format_name));
         out.insert(
@@ -1275,6 +1327,31 @@ fn parse_overlay_shape(
         return Some(OverlayShape::Arrow { from, to });
     }
     None
+}
+
+fn binary_stamp() -> String {
+    let exe = std::env::current_exe().ok();
+    let meta = exe.as_deref().and_then(|p| std::fs::metadata(p).ok());
+    match meta {
+        Some(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{}", m.len(), mtime)
+        }
+        None => "unknown".to_string(),
+    }
+}
+
+fn write_permission_marker() {
+    let marker = paths::support_dir().join("permissions_prompted");
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&marker, binary_stamp());
 }
 
 fn region_roi(display: &DisplayInfo, cx: f64, cy: f64, w: f64, h: f64) -> Roi {

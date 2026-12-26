@@ -1001,3 +1001,59 @@ fn doctor_publishes_measured_cpu_and_memory() {
     );
     assert_eq!(measured["cpu_sample_ms"], json!(500));
 }
+
+#[test]
+fn permissions_request_and_status_report_state() {
+    let h = Harness::new();
+    h.start_daemon();
+    let status = h.run_json(&["permissions", "status", "--json"]);
+    assert_eq!(status["ok"], json!(true));
+    assert_eq!(status["permissions"]["screen_recording"], json!(true));
+    assert_eq!(status["hints"].as_array().unwrap().len(), 0);
+
+    let request = h.run_json(&["permissions", "request", "--json"]);
+    assert_eq!(request["ok"], json!(true));
+    assert_eq!(request["prompted"], json!(true));
+    assert_eq!(request["permissions"]["screen_recording"], json!(true));
+    // The daemon records that it prompted for this binary stamp.
+    assert!(h.path("permissions_prompted").exists());
+    let marker = std::fs::read_to_string(h.path("permissions_prompted")).unwrap();
+    assert!(marker.contains(':'), "marker stamp: {marker}");
+}
+
+#[test]
+fn permissions_status_reports_hints_when_capture_is_missing() {
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_NO_CAPTURE", "1");
+    h.start_daemon();
+    let status = h.run_json(&["permissions", "status", "--json"]);
+    assert_eq!(status["ok"], json!(true));
+    assert_eq!(status["permissions"]["screen_recording"], json!(false));
+    assert!(
+        status["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hint| hint.as_str().unwrap().contains("Screen Recording"))
+    );
+}
+
+#[test]
+fn daemon_install_reports_launch_agent_unit() {
+    let h = Harness::new();
+    let out = h.run(&["daemon", "install", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "install json: {e}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(v["ok"], json!(true));
+    let unit = v["unit"].as_str().unwrap();
+    assert!(
+        unit.starts_with(h.dir.path().to_str().unwrap()),
+        "unit inside SKYDRIVE_HOME: {unit}"
+    );
+    let content = std::fs::read_to_string(unit).expect("unit file");
+    assert!(content.contains("skydrive"), "unit: {content}");
+}

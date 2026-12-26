@@ -31,6 +31,87 @@ fn io_err(what: &str, err: std::io::Error) -> ApiError {
     )
 }
 
+fn uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// Launchd integration is skipped when an isolated `SKYDRIVE_HOME` (tests) is in use
+/// or `SKYDRIVE_NO_LAUNCHD=1`, so tests never touch the user's real LaunchAgent.
+fn launchd_enabled() -> bool {
+    paths::override_root().is_none() && std::env::var("SKYDRIVE_NO_LAUNCHD").as_deref() != Ok("1")
+}
+
+/// macOS LaunchAgent written by `skydrive daemon install`.
+#[cfg(target_os = "macos")]
+fn launch_agent_plist() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home).join("Library/LaunchAgents/com.skydrive.daemon.plist")
+    })
+}
+
+/// Load the LaunchAgent into the user's GUI domain so the daemon runs with its own
+/// launchd identity (this is what makes macOS System Settings attribute TCC grants
+/// to `skydrive` itself instead of the spawning shell).
+pub fn bootstrap_launch_agent() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !launchd_enabled() {
+            return Err("launchd disabled for this environment".to_string());
+        }
+        let plist = launch_agent_plist().ok_or_else(|| "HOME is not set".to_string())?;
+        if !plist.exists() {
+            return Err(format!("launch agent not found: {}", plist.display()));
+        }
+        let domain = format!("gui/{}", uid());
+        let output = Command::new("launchctl")
+            .args(["bootstrap", &domain, plist.to_str().unwrap_or("")])
+            .output()
+            .map_err(|e| format!("launchctl bootstrap failed to run: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            // Error 5 / "already bootstrapped" is fine when the job is already loaded.
+            if !stderr.contains("already")
+                && !stderr.contains("37")
+                && !stderr.contains("service already loaded")
+            {
+                crate::log::warn(format!("launchctl bootstrap: {stderr}"));
+            }
+        }
+        if wait_for_ping(START_WAIT) {
+            return Ok(format!("bootstrapped {domain}"));
+        }
+        return Err("launch agent did not answer within 6s".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("launch agent bootstrap is macOS-only".to_string())
+    }
+}
+
+/// Remove the LaunchAgent from the GUI domain so `stop --final` really stays stopped.
+pub fn bootout_launch_agent() {
+    #[cfg(target_os = "macos")]
+    {
+        if launchd_enabled() && launch_agent_plist().map(|p| p.exists()).unwrap_or(false) {
+            let domain = format!("gui/{}/com.skydrive.daemon", uid());
+            let _ = Command::new("launchctl")
+                .args(["bootout", &domain])
+                .status();
+        }
+    }
+}
+
+fn wait_for_ping(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if is_running() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    false
+}
+
 /// Send one request over a fresh connection (no auto-start).
 pub fn try_request(tool: &str, args: Value) -> std::io::Result<Reply> {
     let path = paths::socket_path();
@@ -89,8 +170,32 @@ pub fn request(tool: &str, args: Value) -> Result<Reply, ApiError> {
     }
 }
 
-/// Spawn `skydrive daemon run` detached and wait until it answers a ping.
+/// Spawn the daemon and wait until it answers a ping. When the LaunchAgent is
+/// installed the daemon is started through launchd (own TCC identity); otherwise it
+/// is spawned directly.
 pub fn spawn_daemon() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if launchd_enabled() && launch_agent_plist().map(|p| p.exists()).unwrap_or(false) {
+            if let Ok(plist) = launch_agent_plist().ok_or_else(|| "no HOME".to_string()) {
+                let domain = format!("gui/{}", uid());
+                let _ = Command::new("launchctl")
+                    .args(["bootstrap", &domain, plist.to_str().unwrap_or("")])
+                    .output();
+                if wait_for_ping(START_WAIT) {
+                    return Ok(());
+                }
+                // Job may still be loaded in the exited state; kick it instead.
+                let service = format!("gui/{}/com.skydrive.daemon", uid());
+                let _ = Command::new("launchctl")
+                    .args(["kickstart", "-k", &service])
+                    .output();
+                if wait_for_ping(START_WAIT) {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     Command::new(exe)
         .args(["daemon", "run"])
@@ -102,14 +207,11 @@ pub fn spawn_daemon() -> Result<(), String> {
             crate::log::error(format!("cannot spawn daemon: {e}"));
             format!("cannot spawn daemon: {e}")
         })?;
-    let deadline = Instant::now() + START_WAIT;
-    while Instant::now() < deadline {
-        if is_running() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(80));
+    if wait_for_ping(START_WAIT) {
+        Ok(())
+    } else {
+        Err("daemon did not answer within 6s".into())
     }
-    Err("daemon did not answer within 6s".into())
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -179,6 +281,10 @@ pub fn run_foreground() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
     let (mut daemon_value, hud_server) = Daemon::new(cfg);
     daemon_value.control = control.clone();
+    let prompted = daemon_value.maybe_prompt_permissions();
+    if prompted {
+        crate::log::info("permission prompts issued on startup");
+    }
     daemon_value.socket_path = sock_path.display().to_string();
     let hud_text = daemon_value.hud.text_slot();
     let hud_overlay = daemon_value.hud.overlay_slot();
@@ -359,6 +465,9 @@ pub fn stop_final() -> Result<Value, ApiError> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // A loaded LaunchAgent has KeepAlive; unload it so `stop --final` really stays
+    // stopped (the next tool call / `daemon install` loads it again).
+    bootout_launch_agent();
     Ok(json!({"ok": true, "stopped": true}))
 }
 

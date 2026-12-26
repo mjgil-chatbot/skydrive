@@ -33,6 +33,7 @@ pub const OP_STOP_FINAL: &str = "__stop_final";
 pub const OP_EVENTS: &str = "__events";
 pub const OP_RECORD_STATUS: &str = "__record_status";
 pub const OP_DOCTOR: &str = "__doctor";
+pub const OP_REQUEST_PERMISSIONS: &str = "__request_permissions";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiError {

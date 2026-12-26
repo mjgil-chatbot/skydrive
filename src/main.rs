@@ -114,6 +114,25 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// macOS permissions: request (pop the prompts / add to System Settings) or status
+    Permissions {
+        #[command(subcommand)]
+        cmd: PermissionsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PermissionsCmd {
+    /// Prompt for Screen Recording + Accessibility so skydrive appears in System Settings
+    Request {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show current permission state and remediation hints (no prompt)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -490,6 +509,34 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(0)
         }
+        Commands::Permissions { cmd } => match cmd {
+            PermissionsCmd::Request { json: _ } => {
+                let reply = match server::request(OP_REQUEST_PERMISSIONS, json!({})) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(report_api_error(&e)),
+                };
+                println!("{}", serde_json::to_string_pretty(&reply.to_value())?);
+                Ok(if reply.ok { 0 } else { 1 })
+            }
+            PermissionsCmd::Status { json: _ } => {
+                let reply = match server::request(OP_DOCTOR, json!({})) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(report_api_error(&e)),
+                };
+                if !reply.ok {
+                    println!("{}", reply.to_value());
+                    return Ok(1);
+                }
+                let value = reply.to_value();
+                let out = json!({
+                    "ok": true,
+                    "permissions": value.get("permissions").cloned().unwrap_or(Value::Null),
+                    "hints": value.get("hints").cloned().unwrap_or(json!([])),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                Ok(0)
+            }
+        },
     }
 }
 
@@ -539,6 +586,11 @@ fn run_daemon(cmd: DaemonCmd) -> anyhow::Result<i32> {
         }
         DaemonCmd::Install { json } => {
             let (path, content) = install_unit()?;
+            let bootstrapped = if cfg!(target_os = "macos") {
+                server::bootstrap_launch_agent().ok()
+            } else {
+                None
+            };
             if json {
                 println!(
                     "{}",
@@ -546,11 +598,15 @@ fn run_daemon(cmd: DaemonCmd) -> anyhow::Result<i32> {
                         "ok": true,
                         "unit": path.display().to_string(),
                         "installed": path.exists(),
+                        "bootstrapped": bootstrapped,
                     }))?
                 );
             } else {
                 println!("wrote {}", path.display());
                 println!("{content}");
+                if let Some(message) = &bootstrapped {
+                    println!("{message}");
+                }
             }
             if cfg!(target_os = "macos") {
                 let exe = std::env::current_exe()
@@ -567,6 +623,28 @@ fn run_daemon(cmd: DaemonCmd) -> anyhow::Result<i32> {
 
 fn install_unit() -> anyhow::Result<(PathBuf, String)> {
     let exe = std::env::current_exe()?.display().to_string();
+    // With SKYDRIVE_HOME set (tests) the unit is written inside that isolated root.
+    if let Some(root) = paths::override_root() {
+        let (rel, content) = if cfg!(target_os = "macos") {
+            (
+                "Library/LaunchAgents/com.skydrive.daemon.plist",
+                format!(
+                    "<!-- skydrive launch agent for {exe} (KeepAlive: SuccessfulExit=false) -->\n"
+                ),
+            )
+        } else {
+            (
+                ".config/systemd/user/skydrive.service",
+                format!("[Service]\nExecStart={exe} daemon run\n"),
+            )
+        };
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &content)?;
+        return Ok((path, content));
+    }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var("HOME")?;
@@ -584,7 +662,11 @@ fn install_unit() -> anyhow::Result<(PathBuf, String)> {
     <string>run</string>
   </array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>/tmp/skydrive.out.log</string>
   <key>StandardErrorPath</key><string>/tmp/skydrive.err.log</string>

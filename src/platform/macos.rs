@@ -11,9 +11,12 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
+use objc2_app_kit::NSWorkspace;
+use objc2_application_services::{
+    AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
+};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize,
 };
 use objc2_core_graphics::{
     CGDataProvider, CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode,
@@ -21,7 +24,8 @@ use objc2_core_graphics::{
     CGDisplayModeGetWidth, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventField,
     CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
     CGGetOnlineDisplayList, CGImage, CGMainDisplayID, CGMouseButton,
-    CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGWarpMouseCursorPosition,
+    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
+    CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{NSArray, NSError, NSMutableArray};
 use objc2_screen_capture_kit::{
@@ -93,6 +97,23 @@ impl Backend for MacBackend {
         }
     }
 
+    fn request_permissions(&self) -> Permissions {
+        // Screen Recording: pops the system prompt and adds the daemon (path + code
+        // signature) to System Settings > Screen & System Audio Recording.
+        let _ = CGRequestScreenCaptureAccess();
+        // Accessibility: `prompt: true` shows the "would like to control this computer"
+        // dialog once and adds the daemon to System Settings > Accessibility.
+        if !unsafe { AXIsProcessTrusted() } {
+            unsafe {
+                let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
+                let value = CFBoolean::new(true);
+                let options = CFDictionary::<CFString, CFBoolean>::from_slices(&[&*key], &[value]);
+                let _ = AXIsProcessTrustedWithOptions(Some(options.as_opaque()));
+            }
+        }
+        self.permissions()
+    }
+
     fn displays(&self) -> Result<Vec<DisplayInfo>, ApiError> {
         let mut ids = [0u32; 16];
         let mut count: u32 = 0;
@@ -123,14 +144,23 @@ impl Backend for MacBackend {
             .map_err(|_| ApiError::new(ErrorCode::NoDisplay, "invalid display id"))?;
         let exclude_self = self.hide_self_window();
         let exclude_apps = self.exclude_apps.clone();
+        let pixel_w = display.width;
+        let pixel_h = display.height;
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Frame, String>>(1);
+        // Phase 1: shareable content -> SCContentFilter + SCStreamConfiguration.
+        // Building these inside the completion handler is fine, but the screenshot
+        // request must NOT wait for a completion on the same queue (deadlock).
+        struct SendContent {
+            filter: *mut SCContentFilter,
+            config: *mut SCStreamConfiguration,
+        }
+        unsafe impl Send for SendContent {}
 
-        // 1. Shareable content (async) -> find the SCDisplay + windows to exclude.
-        let tx_content = tx.clone();
+        let (tx_content, rx_content) =
+            std::sync::mpsc::sync_channel::<Result<SendContent, String>>(1);
         let content_block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
-                let result = (|| -> Result<Frame, String> {
+                let result = (|| -> Result<SendContent, String> {
                     if content.is_null() {
                         let msg = if error.is_null() {
                             "ScreenCaptureKit returned no content".to_string()
@@ -153,57 +183,72 @@ impl Backend for MacBackend {
                     };
                     let config = unsafe { SCStreamConfiguration::new() };
                     unsafe {
-                        config.setWidth(display_width(&sc_display) as usize);
-                        config.setHeight(display_height(&sc_display) as usize);
+                        // SCDisplay::width/height are points; the API works in screenshot
+                        // pixels (SPEC §5), so scale to the monitor's pixel dimensions.
+                        config.setWidth(pixel_w as usize);
+                        config.setHeight(pixel_h as usize);
                         config.setShowsCursor(false);
                         config.setScalesToFit(false);
                     }
-                    let (shot_tx, shot_rx) =
-                        std::sync::mpsc::sync_channel::<Result<Frame, String>>(1);
-                    let shot_block =
-                        RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
-                            let result = (|| -> Result<Frame, String> {
-                                if image.is_null() {
-                                    let msg = if error.is_null() {
-                                        "ScreenCaptureKit returned no image".to_string()
-                                    } else {
-                                        unsafe { (*error).localizedDescription().to_string() }
-                                    };
-                                    return Err(msg);
-                                }
-                                let cg = unsafe { &*image };
-                                cgimage_to_rgba(cg)
-                            })();
-                            let _ = shot_tx.send(result);
-                        });
-                    unsafe {
-                        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                            &filter,
-                            &config,
-                            Some(&shot_block),
-                        );
-                    }
-                    match shot_rx.recv_timeout(Duration::from_secs(3)) {
-                        Ok(result) => result,
-                        Err(_) => Err("screenshot timed out".to_string()),
-                    }
+                    Ok(SendContent {
+                        filter: Retained::into_raw(filter),
+                        config: Retained::into_raw(config),
+                    })
                 })();
-                if tx_content.send(result).is_err() {
-                    // receiver gone
-                }
+                let _ = tx_content.send(result);
             },
         );
+        crate::log::info(format!(
+            "capture: requesting shareable content for display {target_display_id}"
+        ));
         unsafe {
             SCShareableContent::getShareableContentWithCompletionHandler(&content_block);
         }
-        match rx.recv_timeout(Duration::from_secs(4)) {
-            Ok(Ok(frame)) => Ok(frame),
-            Ok(Err(msg)) => Err(ApiError::new(ErrorCode::CaptureDenied, msg)),
-            Err(_) => Err(ApiError::new(
-                ErrorCode::CaptureDenied,
-                "ScreenCaptureKit shareable-content request timed out",
-            )),
+        let content = match rx_content.recv_timeout(Duration::from_secs(4)) {
+            Ok(Ok(content)) => content,
+            Ok(Err(msg)) => return Err(ApiError::new(ErrorCode::CaptureDenied, msg)),
+            Err(_) => {
+                return Err(ApiError::new(
+                    ErrorCode::CaptureDenied,
+                    "ScreenCaptureKit shareable-content request timed out",
+                ));
+            }
+        };
+        let filter = unsafe { Retained::<SCContentFilter>::from_raw(content.filter) }
+            .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "null content filter"))?;
+        let config = unsafe { Retained::<SCStreamConfiguration>::from_raw(content.config) }
+            .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "null stream configuration"))?;
+
+        // Phase 2: take the screenshot from this thread.
+        let (tx_shot, rx_shot) = std::sync::mpsc::sync_channel::<Result<Frame, String>>(1);
+        let shot_block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            let result = (|| -> Result<Frame, String> {
+                if image.is_null() {
+                    let msg = if error.is_null() {
+                        "ScreenCaptureKit returned no image".to_string()
+                    } else {
+                        unsafe { (*error).localizedDescription().to_string() }
+                    };
+                    return Err(msg);
+                }
+                let cg = unsafe { &*image };
+                cgimage_to_rgba(cg)
+            })();
+            let _ = tx_shot.send(result);
+        });
+        crate::log::info("capture: requesting screenshot");
+        unsafe {
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                &filter,
+                &config,
+                Some(&shot_block),
+            );
         }
+        let result = match rx_shot.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(_) => Err("screenshot timed out".to_string()),
+        };
+        result.map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))
     }
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {
@@ -214,13 +259,24 @@ impl Backend for MacBackend {
             ));
         }
         let system_wide = unsafe { objc2_application_services::AXUIElementCreateSystemWide() };
-        let app = attr_element(&system_wide, "AXFocusedApplication").ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::AccessibilityDenied,
-                "no focused application (accessibility unavailable)",
-            )
-        })?;
+        // AXFocusedApplication is sometimes missing (no key window); fall back to
+        // NSWorkspace's frontmost application.
+        let app = match attr_element(&system_wide, "AXFocusedApplication") {
+            Some(app) => app,
+            None => {
+                let workspace = NSWorkspace::sharedWorkspace();
+                let running = workspace.frontmostApplication().ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::AccessibilityDenied,
+                        "no focused application (accessibility unavailable)",
+                    )
+                })?;
+                let pid = running.processIdentifier();
+                unsafe { objc2_application_services::AXUIElementCreateApplication(pid) }
+            }
+        };
         let window = attr_element(&app, "AXFocusedWindow")
+            .or_else(|| attr_element(&app, "AXMainWindow"))
             .or_else(|| {
                 attr_objects(&app, "AXWindows")
                     .into_iter()
@@ -520,14 +576,6 @@ fn display_info(id: CGDirectDisplayID, primary: bool) -> DisplayInfo {
         origin_y: bounds.origin.y,
         primary,
     }
-}
-
-fn display_width(display: &SCDisplay) -> u32 {
-    unsafe { display.width().max(1) as u32 }
-}
-
-fn display_height(display: &SCDisplay) -> u32 {
-    unsafe { display.height().max(1) as u32 }
 }
 
 fn find_sc_display(

@@ -74,6 +74,11 @@ pub trait Backend: Send {
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
     fn permissions(&self) -> Permissions;
+    /// Trigger the OS permission prompts (macOS: adds the daemon to the System
+    /// Settings lists for Screen Recording and Accessibility). Never blocks.
+    fn request_permissions(&self) -> Permissions {
+        self.permissions()
+    }
     fn displays(&self) -> Result<Vec<DisplayInfo>, ApiError>;
     fn capture(&self, display: &DisplayInfo, exclude_windows: &[u64]) -> Result<Frame, ApiError>;
     /// Elements of the active window, top-level walk order.
