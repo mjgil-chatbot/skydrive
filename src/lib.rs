@@ -11,6 +11,7 @@ pub mod log;
 pub mod mcp;
 pub mod paths;
 pub mod platform;
+pub mod png_stream;
 pub mod png_util;
 pub mod record;
 pub mod ring;

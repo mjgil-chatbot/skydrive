@@ -135,18 +135,19 @@ impl Frame {
                 let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
                 let row_len = self.width as usize * 4;
                 let mut error: Option<String> = None;
-                source.with_bgra(&mut |data, row_bytes| {
-                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
-                        error = Some("BGRA buffer is smaller than the frame".to_string());
-                        return;
-                    }
-                    for y in 0..self.height as usize {
-                        let src = &data[y * row_bytes..y * row_bytes + row_len];
-                        let dst = &mut out[y * row_len..(y + 1) * row_len];
-                        bgra_row_to_rgba(src, dst);
-                    }
-                })
-                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+                source
+                    .with_bgra(&mut |data, row_bytes| {
+                        if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                            error = Some("BGRA buffer is smaller than the frame".to_string());
+                            return;
+                        }
+                        for y in 0..self.height as usize {
+                            let src = &data[y * row_bytes..y * row_bytes + row_len];
+                            let dst = &mut out[y * row_len..(y + 1) * row_len];
+                            bgra_row_to_rgba(src, dst);
+                        }
+                    })
+                    .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
                 if let Some(error) = error {
                     return Err(ApiError::new(ErrorCode::CaptureDenied, error));
                 }
@@ -168,20 +169,21 @@ impl Frame {
                 let out_row = r.width as usize * 4;
                 let mut out = vec![0u8; out_row * r.height as usize];
                 let mut error: Option<String> = None;
-                source.with_bgra(&mut |data, row_bytes| {
-                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
-                        error = Some("BGRA buffer is smaller than the frame".to_string());
-                        return;
-                    }
-                    for row in 0..r.height as usize {
-                        let sy = r.y as usize + row;
-                        let start = sy * row_bytes + r.x as usize * 4;
-                        let src = &data[start..start + out_row];
-                        let dst = &mut out[row * out_row..(row + 1) * out_row];
-                        bgra_row_to_rgba(src, dst);
-                    }
-                })
-                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+                source
+                    .with_bgra(&mut |data, row_bytes| {
+                        if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                            error = Some("BGRA buffer is smaller than the frame".to_string());
+                            return;
+                        }
+                        for row in 0..r.height as usize {
+                            let sy = r.y as usize + row;
+                            let start = sy * row_bytes + r.x as usize * 4;
+                            let src = &data[start..start + out_row];
+                            let dst = &mut out[row * out_row..(row + 1) * out_row];
+                            bgra_row_to_rgba(src, dst);
+                        }
+                    })
+                    .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
                 if let Some(error) = error {
                     return Err(ApiError::new(ErrorCode::CaptureDenied, error));
                 }
@@ -198,32 +200,37 @@ impl Frame {
         }
         match &self.pixels {
             FramePixels::Rgba(buf) => Ok(crate::coords::downscale_rgba(
-                buf, self.width, self.height, max_w, max_h,
+                buf,
+                self.width,
+                self.height,
+                max_w,
+                max_h,
             )),
             FramePixels::Bgra(source) => {
                 let row_len = self.width as usize * 4;
                 let out_row = w as usize * 4;
                 let mut out = vec![0u8; out_row * h as usize];
                 let mut error: Option<String> = None;
-                source.with_bgra(&mut |data, row_bytes| {
-                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
-                        error = Some("BGRA buffer is smaller than the frame".to_string());
-                        return;
-                    }
-                    for y in 0..h as usize {
-                        let sy = (y as f64 * self.height as f64 / h as f64) as usize;
-                        for x in 0..w as usize {
-                            let sx = (x as f64 * self.width as f64 / w as f64) as usize;
-                            let s = sy * row_bytes + sx * 4;
-                            let d = y * out_row + x * 4;
-                            out[d] = data[s + 2];
-                            out[d + 1] = data[s + 1];
-                            out[d + 2] = data[s];
-                            out[d + 3] = data[s + 3];
+                source
+                    .with_bgra(&mut |data, row_bytes| {
+                        if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                            error = Some("BGRA buffer is smaller than the frame".to_string());
+                            return;
                         }
-                    }
-                })
-                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+                        for y in 0..h as usize {
+                            let sy = (y as f64 * self.height as f64 / h as f64) as usize;
+                            for x in 0..w as usize {
+                                let sx = (x as f64 * self.width as f64 / w as f64) as usize;
+                                let s = sy * row_bytes + sx * 4;
+                                let d = y * out_row + x * 4;
+                                out[d] = data[s + 2];
+                                out[d + 1] = data[s + 1];
+                                out[d + 2] = data[s];
+                                out[d + 3] = data[s + 3];
+                            }
+                        }
+                    })
+                    .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
                 if let Some(error) = error {
                     return Err(ApiError::new(ErrorCode::CaptureDenied, error));
                 }
@@ -377,8 +384,16 @@ mod tests {
     fn bgra_frame_converts_and_crops_like_rgba() {
         let (rgba, bgra) = bgra_frame(37, 23, 8);
         let reference = Frame::from_vec(37, 23, rgba);
-        assert_eq!(bgra.to_rgba_vec().unwrap(), reference.to_rgba_vec().unwrap());
-        let roi = Roi { x: 5, y: 3, width: 11, height: 7 };
+        assert_eq!(
+            bgra.to_rgba_vec().unwrap(),
+            reference.to_rgba_vec().unwrap()
+        );
+        let roi = Roi {
+            x: 5,
+            y: 3,
+            width: 11,
+            height: 7,
+        };
         let a = bgra.crop(&roi).unwrap();
         let b = reference.crop(&roi).unwrap();
         assert_eq!(a.rgba_slice().unwrap(), b.rgba_slice().unwrap());
@@ -402,7 +417,12 @@ mod tests {
     #[test]
     fn crop_rejects_out_of_bounds_roi() {
         let (_, bgra) = bgra_frame(10, 10, 0);
-        let roi = Roi { x: 8, y: 8, width: 5, height: 5 };
+        let roi = Roi {
+            x: 8,
+            y: 8,
+            width: 5,
+            height: 5,
+        };
         assert!(bgra.crop(&roi).is_err());
     }
 }

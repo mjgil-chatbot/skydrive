@@ -8,29 +8,133 @@
 //! frame: `Frame::crop`/`downscale`/`hash_roi` convert only the pixels they need.
 
 use crate::api::{ApiError, ErrorCode};
-use crate::platform::Frame;
+use crate::platform::{Frame, bgra_row_to_rgba};
 use crate::png_util::{encode_jpeg, encode_png};
 
 pub fn encode_frame(frame: &Frame, format: &str) -> Result<Vec<u8>, ApiError> {
     match format {
         "png" => match frame.rgba_slice() {
             Some(rgba) => encode_png(rgba, frame.width, frame.height),
-            None => {
-                let rgba = frame.to_rgba_vec()?;
-                encode_png(&rgba, frame.width, frame.height)
-            }
+            None => encode_png_bgra(frame),
         },
         "jpeg" | "jpg" => match frame.rgba_slice() {
             Some(rgba) => encode_jpeg(rgba, frame.width, frame.height),
-            None => {
-                let rgba = frame.to_rgba_vec()?;
-                encode_jpeg(&rgba, frame.width, frame.height)
-            }
+            None => encode_jpeg_bgra(frame),
         },
         other => Err(ApiError::bad_request(format!(
             "unsupported image format '{other}' (expected png or jpeg)"
         ))),
     }
+}
+
+fn source_or_err(
+    frame: &Frame,
+) -> Result<std::sync::Arc<dyn crate::platform::BgraSource>, ApiError> {
+    frame
+        .bgra_source()
+        .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "frame has no pixel source"))
+}
+
+/// Stream PNG rows straight from the BGRA pixel buffer (Sub filter + fdeflate), so no
+/// full RGBA copy is allocated.
+fn encode_png_bgra(frame: &Frame) -> Result<Vec<u8>, ApiError> {
+    let source = source_or_err(frame)?;
+    let width = frame.width;
+    let height = frame.height;
+    let row_len = width as usize * 4;
+    let mut out: Option<Vec<u8>> = None;
+    let mut error: Option<ApiError> = None;
+    source
+        .with_bgra(&mut |data, row_bytes| {
+            if row_bytes < row_len || data.len() < row_bytes * height as usize {
+                error = Some(ApiError::new(
+                    ErrorCode::CaptureDenied,
+                    "BGRA buffer is smaller than the frame",
+                ));
+                return;
+            }
+            let result = crate::png_stream::encode_png_stream(width, height, |y, dst| {
+                let start = y as usize * row_bytes;
+                bgra_row_to_rgba(&data[start..start + row_len], dst);
+                Ok(())
+            });
+            match result {
+                Ok(bytes) => out = Some(bytes),
+                Err(e) => error = Some(e),
+            }
+        })
+        .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    out.ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "frame has no pixel data"))
+}
+
+/// JPEG directly from the locked BGRA buffer (`ColorType::Bgra`); packs rows only when
+/// the source has row padding.
+fn encode_bgra_jpeg_slice(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err("image too large for JPEG".to_string());
+    }
+    jpeg_encoder::Encoder::new(out, 85)
+        .encode(
+            data,
+            width as u16,
+            height as u16,
+            jpeg_encoder::ColorType::Bgra,
+        )
+        .map_err(|e| format!("jpeg encode failed: {e}"))
+}
+
+fn encode_jpeg_bgra(frame: &Frame) -> Result<Vec<u8>, ApiError> {
+    let source = source_or_err(frame)?;
+    let width = frame.width;
+    let height = frame.height;
+    let row_len = width as usize * 4;
+    let mut out = Vec::new();
+    let mut error: Option<String> = None;
+    let mut done = false;
+    let mut packed: Option<Vec<u8>> = None;
+    source
+        .with_bgra(&mut |data, row_bytes| {
+            if row_bytes < row_len || data.len() < row_bytes * height as usize {
+                error = Some("BGRA buffer is smaller than the frame".to_string());
+                return;
+            }
+            if row_bytes == row_len {
+                match encode_bgra_jpeg_slice(
+                    &data[..row_len * height as usize],
+                    width,
+                    height,
+                    &mut out,
+                ) {
+                    Ok(()) => done = true,
+                    Err(e) => error = Some(e),
+                }
+            } else {
+                let mut buf = vec![0u8; row_len * height as usize];
+                for y in 0..height as usize {
+                    buf[y * row_len..(y + 1) * row_len]
+                        .copy_from_slice(&data[y * row_bytes..y * row_bytes + row_len]);
+                }
+                packed = Some(buf);
+            }
+        })
+        .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
+    if let Some(error) = error {
+        return Err(ApiError::bad_request(error));
+    }
+    if !done {
+        let buf = packed
+            .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "frame has no pixel data"))?;
+        encode_bgra_jpeg_slice(&buf, width, height, &mut out).map_err(ApiError::bad_request)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -80,14 +184,33 @@ mod tests {
         (Frame::from_vec(width, height, rgba), bgra_frame)
     }
 
+    fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
     #[test]
     fn png_and_jpeg_from_bgra_match_rgba() {
         for padding in [0usize, 12] {
             let (rgba, bgra) = fixtures(31, 17, padding);
             let png_a = encode_frame(&rgba, "png").unwrap();
             let png_b = encode_frame(&bgra, "png").unwrap();
-            assert_eq!(png_a, png_b, "png padding {padding}");
             assert_eq!(&png_b[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(
+                decode_png(&png_a),
+                decode_png(&png_b),
+                "png padding {padding}"
+            );
+            assert!(
+                png_b.len() <= png_a.len() + 64,
+                "png size {} vs {} (padding {padding})",
+                png_b.len(),
+                png_a.len()
+            );
 
             let jpg_a = encode_frame(&rgba, "jpeg").unwrap();
             let jpg_b = encode_frame(&bgra, "jpeg").unwrap();

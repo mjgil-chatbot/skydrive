@@ -588,9 +588,8 @@ impl PixelBufferFrame {
 impl BgraSource for PixelBufferFrame {
     fn with_bgra(&self, f: &mut dyn FnMut(&[u8], usize)) -> Result<(), String> {
         let pixel_buffer = (&*self.buffer as *const CVImageBuffer) as *mut c_void;
-        let locked = unsafe {
-            CVPixelBufferLockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY)
-        };
+        let locked =
+            unsafe { CVPixelBufferLockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
         if locked != 0 {
             return Err(format!("CVPixelBufferLockBaseAddress failed: {locked}"));
         }
@@ -601,9 +600,8 @@ impl BgraSource for PixelBufferFrame {
                 return Err("malformed pixel buffer".to_string());
             }
             // SAFETY: the buffer is locked read-only for row_bytes * height bytes.
-            let data = unsafe {
-                std::slice::from_raw_parts(base, row_bytes * self.height as usize)
-            };
+            let data =
+                unsafe { std::slice::from_raw_parts(base, row_bytes * self.height as usize) };
             f(data, row_bytes);
             Ok(())
         })();
