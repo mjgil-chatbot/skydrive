@@ -1057,3 +1057,124 @@ fn daemon_install_reports_launch_agent_unit() {
     let content = std::fs::read_to_string(unit).expect("unit file");
     assert!(content.contains("skydrive"), "unit: {content}");
 }
+
+#[test]
+fn act_return_observation_includes_a_fresh_observation() {
+    let h = Harness::new();
+    h.start_daemon();
+    h.run_json(&["observe", "--json"]);
+    let reply = h.run_json(&[
+        "act",
+        r#"{"action":{"click":{"target":{"x":50,"y":50}}},"return_observation":true}"#,
+    ]);
+    assert_eq!(reply["ok"], json!(true));
+    let obs = &reply["observation"];
+    assert_eq!(obs["ok"], json!(true));
+    assert_eq!(obs["monitor_id"], json!("fake-0"));
+    assert_eq!(obs["elements"].as_array().unwrap().len(), 3);
+    assert!(obs["observation_id"].as_str().unwrap().starts_with("obs-"));
+}
+
+#[test]
+fn replay_frames_modes_filter_events() {
+    let h = Harness::new();
+    let rec_dir = h.path("data/recordings/20260101T000000Z-frames");
+    std::fs::create_dir_all(rec_dir.join("frames")).unwrap();
+    std::fs::write(
+        rec_dir.join("events.jsonl"),
+        concat!(
+            "{\"seq\":1,\"ts\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"observe\",\"observation_id\":\"obs-1\"}\n",
+            "{\"seq\":2,\"ts\":\"2026-01-01T00:00:01.000Z\",\"kind\":\"observe\",\"observation_id\":\"obs-2\"}\n",
+            "{\"seq\":3,\"ts\":\"2026-01-01T00:00:02.000Z\",\"kind\":\"act\",\"target\":\"click\",\"landed\":true}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(rec_dir.join("frames/obs-1.png"), b"png").unwrap();
+    std::fs::write(rec_dir.join("meta.json"), "{\"unclean\":false}").unwrap();
+
+    let none = h.run_json(&[
+        "replay",
+        rec_dir.to_str().unwrap(),
+        "--json",
+        "--frames",
+        "none",
+    ]);
+    let none_kinds: Vec<&str> = none["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(none_kinds, vec!["act"]);
+
+    let on_change = h.run_json(&[
+        "replay",
+        rec_dir.to_str().unwrap(),
+        "--json",
+        "--frames",
+        "on-change",
+    ]);
+    let on_change_kinds: Vec<&str> = on_change["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(on_change_kinds, vec!["observe", "act"]);
+    assert_eq!(on_change["events"][0]["observation_id"], json!("obs-1"));
+
+    let all = h.run_json(&[
+        "replay",
+        rec_dir.to_str().unwrap(),
+        "--json",
+        "--frames",
+        "all",
+    ]);
+    assert_eq!(all["events"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn sigkill_mid_recording_leaves_unclean_recording_that_replay_reads() {
+    let h = Harness::new();
+    h.start_daemon();
+    let started = h.run_json(&["record", "start"]);
+    let dir = started["dir"].as_str().unwrap().to_string();
+    h.run_json(&["observe", "--json"]);
+    let pid = send_raw(&h, "__ping", json!({}))["pid"].as_u64().unwrap();
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    // Next call auto-starts a fresh daemon, which marks the orphaned recording unclean.
+    let obs = h.run_json_autostart(&["observe", "--json"]);
+    assert_eq!(obs["ok"], json!(true));
+
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(&dir).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["unclean"], json!(true));
+    let replay = h.run_json(&["replay", &dir, "--json"]);
+    assert_eq!(replay["ok"], json!(true));
+    assert_eq!(replay["unclean"], json!(true));
+    assert!(
+        replay["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == json!("observe"))
+    );
+    assert!(replay["frames"].as_object().unwrap().len() >= 1);
+}
+
+#[test]
+fn session_stop_after_cancel_does_not_leak_into_the_next_batch() {
+    let h = Harness::new();
+    h.start_daemon();
+    // A stop request with no active batch must not cancel the next action.
+    let stop = send_raw(&h, "session_stop", json!({}));
+    assert_eq!(stop["ok"], json!(true));
+    let reply = h.run_json(&["act", r#"{"click":{"target":{"x":100,"y":100}}}"#]);
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["landed"], json!(true));
+    assert_eq!(reply["results"][0]["landed"], json!(true));
+}

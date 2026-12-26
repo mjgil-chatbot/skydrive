@@ -188,16 +188,21 @@ held inputs, per-step timeout, `session_stop` batch cancellation, overlay shape 
 and monitor targeting, event ring, recording/replay (including unclean recordings,
 redaction, unwritable-dir degraded, `--speed` pacing), log file output, MCP stdio
 handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`,
-`permissions request/status`, LaunchAgent unit install, and doctor permission hints +
-measured CPU/RSS.
+`permissions request/status`, LaunchAgent unit install, `return_observation`, replay
+`--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, and
+doctor permission hints + measured CPU/RSS.
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
 Live-verified end to end: both permissions granted under the launchd identity;
-`desktop_observe` returns a 2940×1912 PNG (~1.6–2.4 MB) plus 94–113 AX elements of the
-focused window; ROI crops, `format: "jpeg"` (350 KB), recording/replay, overlay shapes,
-`stop --final` (stays stopped), auto-start on the next tool call, and launchd restart
-after `kill -9` all work.
+`desktop_observe` returns a 2940×1912 PNG (~1.6–2.4 MB) plus 90–113 AX elements of the
+focused window (with `focused` reported, including controls outside the walked tree);
+ROI crops, `format: "jpeg"` (350 KB), recording/replay, overlay shapes, `stop --final`
+(stays quiet), auto-start on the next tool call, and launchd restart after `kill -9` all
+work. Input was verified in a throwaway self-test window: `desktop_act` `type` typed
+`hello skydrive` into the focused AXTextField (field read back by the app and by the
+next `observe` as `focused.value`), reporting `landed: true`; clicking into the
+already-focused empty field correctly reported `landed: false` (no pixel change).
 
 `skydrive doctor --json` → `measured`:
 
@@ -218,8 +223,9 @@ after `kill -9` all work.
   the nominal §19 budgets (30 ms at 1080p, 60 MB): the ScreenCaptureKit round-trip and
   per-frame RGBA/PNG buffers dominate. A streaming `SCStream` capture path is the
   remaining optimization.
-* `focused` is reported only when an element exposes `AXFocused`; many apps focus a
-  sub-element outside the bounded walk, so it can be `null` (the element table is intact).
+* `focused` prefers an element's own `AXFocused` flag and otherwise appends the system
+  `AXFocusedUIElement` as an extra element when it falls outside the bounded walk; it is
+  `null` only when the app exposes no focused UI element at all.
 * Live macOS capture/AX semantics require Screen Recording + Accessibility granted to the
   signed `skydrive` binary via System Settings (`skydrive permissions request`). Missing
   grants keep the daemon degraded (never exits).

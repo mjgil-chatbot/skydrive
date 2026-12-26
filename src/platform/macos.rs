@@ -294,12 +294,23 @@ impl Backend for MacBackend {
         if !elements.iter().any(|e| e.focused) {
             if let Some(focused_el) = attr_element(&system_wide, "AXFocusedUIElement") {
                 if let Some(info) = element_info(&focused_el) {
-                    if let Some(found) = elements.iter_mut().find(|e| {
+                    let matched = elements.iter_mut().find(|e| {
                         e.role == info.0
                             && (e.frame[0] - info.1[0]).abs() < 2.0
                             && (e.frame[1] - info.1[1]).abs() < 2.0
-                    }) {
-                        found.focused = true;
+                    });
+                    match matched {
+                        Some(found) => found.focused = true,
+                        None => {
+                            // The focused control is outside the bounded walk (deep web
+                            // content, popovers): report it as an extra element.
+                            let handle = (&*focused_el as *const AXUIElement) as usize as u64;
+                            if let Some(mut raw) = element_info_with_handle(&focused_el, handle) {
+                                raw.focused = true;
+                                registry.insert(handle, SendAx(focused_el.clone()));
+                                elements.push(raw);
+                            }
+                        }
                     }
                 }
             }

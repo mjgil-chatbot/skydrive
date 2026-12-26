@@ -470,6 +470,9 @@ impl Daemon {
             Some((rgba, w, h)) => (rgba.as_slice(), *w, *h),
             None => (&source_frame.rgba, source_frame.width, source_frame.height),
         };
+        // Remember the pre-downscale dimensions, then release the pixel buffers as
+        // soon as the image is encoded (they are ~22 MB each on a retina display).
+        let source_dims = (source_frame.width, source_frame.height);
 
         let mut elements: Vec<ElementOut> = Vec::new();
         let mut focused: Option<FocusedOut> = None;
@@ -555,6 +558,9 @@ impl Daemon {
             };
             image_bytes = Some(bytes);
         }
+        let out_dims = (out_w, out_h);
+        drop(downscaled);
+        drop(source_frame);
 
         // Auto-start a recording on the first observe when record.enabled = true.
         if self.cfg.record.enabled && !self.recorder.is_active() {
@@ -568,8 +574,8 @@ impl Daemon {
             None,
             Some(observation_id.clone()),
             Some(json!({
-                "width": out_w,
-                "height": out_h,
+                "width": out_dims.0,
+                "height": out_dims.1,
                 "roi_origin": roi_origin,
                 "elements": elements.len(),
             })),
@@ -581,19 +587,19 @@ impl Daemon {
         }
 
         let image = ImageMeta {
-            width: out_w,
-            height: out_h,
+            width: out_dims.0,
+            height: out_dims.1,
             scale: display.scale,
             origin_x: display.origin_x,
             origin_y: display.origin_y,
             roi_origin,
-            source_width: if out_w != source_frame.width {
-                Some(source_frame.width)
+            source_width: if out_dims.0 != source_dims.0 {
+                Some(source_dims.0)
             } else {
                 None
             },
-            source_height: if out_h != source_frame.height {
-                Some(source_frame.height)
+            source_height: if out_dims.1 != source_dims.1 {
+                Some(source_dims.1)
             } else {
                 None
             },
@@ -761,7 +767,12 @@ impl Daemon {
                 ..ObserveArgs::default()
             };
             match self.observe(&observe_args) {
-                Ok(obs) => body.insert("observation".into(), obs),
+                Ok(mut obs) => {
+                    if let Some(obj) = obs.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(true));
+                    }
+                    body.insert("observation".into(), obs)
+                }
                 Err(e) => body.insert("observation".into(), json!({"ok": false, "error": e})),
             };
         } else {
