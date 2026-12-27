@@ -146,55 +146,66 @@ impl MacHud {
     }
 
     /// Pump the main-thread run loop from HUD commands (used by the helper process).
+    /// Each tick runs inside its own autorelease pool so the `NSDate`/`NSString`/`NSImage`
+    /// temporaries AppKit autoreleases are drained every tick instead of piling up for the
+    /// lifetime of the helper (which previously kept the helper ~19 MB above idle after an
+    /// overlay was cleared).
     fn run_commands(mut self, rx: Receiver<HudCommand>) {
         let mut overlay = OverlayState::default();
         let mut last_version: u64 = 0;
         let mut running = true;
         while running {
-            loop {
-                match rx.try_recv() {
-                    Ok(HudCommand::Status { text }) => unsafe {
-                        let ns = NSString::from_str(&text);
-                        self.status_line.setTitle(&ns);
-                        self.status_item_button.setToolTip(Some(&ns));
-                    },
-                    Ok(HudCommand::Overlay {
-                        shapes,
-                        hover_to_clear,
-                        auto_clear_ms,
-                    }) => {
-                        overlay.shapes = shapes;
-                        overlay.hover_to_clear = hover_to_clear;
-                        overlay.auto_clear_at =
-                            auto_clear_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-                        overlay.version += 1;
-                    }
-                    Ok(HudCommand::Quit) => {
-                        running = false;
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        running = false;
-                        break;
+            objc2::rc::autoreleasepool(|_| {
+                loop {
+                    match rx.try_recv() {
+                        Ok(HudCommand::Status { text }) => unsafe {
+                            let ns = NSString::from_str(&text);
+                            self.status_line.setTitle(&ns);
+                            self.status_item_button.setToolTip(Some(&ns));
+                        },
+                        Ok(HudCommand::Overlay {
+                            shapes,
+                            hover_to_clear,
+                            auto_clear_ms,
+                        }) => {
+                            overlay.shapes = shapes;
+                            overlay.hover_to_clear = hover_to_clear;
+                            overlay.auto_clear_at =
+                                auto_clear_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+                            overlay.version += 1;
+                        }
+                        Ok(HudCommand::Quit) => {
+                            running = false;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            running = false;
+                            break;
+                        }
                     }
                 }
-            }
+                if !running {
+                    return;
+                }
+                if !overlay.shapes.is_empty() && self.ensure_overlay_screens() {
+                    // Panels were just created or the screen layout changed (hot-plug):
+                    // force a repaint on the new layout.
+                    overlay.version += 1;
+                }
+                self.pump(&mut overlay, &mut last_version);
+            });
             if !running {
                 break;
             }
-            if !overlay.shapes.is_empty() && self.ensure_overlay_screens() {
-                // Panels were just created or the screen layout changed (hot-plug):
-                // force a repaint on the new layout.
-                overlay.version += 1;
-            }
-            self.pump(&mut overlay, &mut last_version);
             // Idle cheaply: wake 2x/s when nothing is drawn, 20x/s while shapes are
             // on screen (auto-clear / hover-to-clear need the finer tick).
             let interval = if overlay.shapes.is_empty() { 0.5 } else { 0.05 };
-            let run_loop = NSRunLoop::currentRunLoop();
-            let until = NSDate::dateWithTimeIntervalSinceNow(interval);
-            run_loop.runUntilDate(&until);
+            objc2::rc::autoreleasepool(|_| {
+                let run_loop = NSRunLoop::currentRunLoop();
+                let until = NSDate::dateWithTimeIntervalSinceNow(interval);
+                run_loop.runUntilDate(&until);
+            });
         }
         self.drop_overlay_screens();
         unsafe {
@@ -272,7 +283,7 @@ impl MacHud {
 /// on stdout, then serves `HudCommand` JSON lines from stdin until it closes (daemon
 /// exit / kill) or a `quit` command arrives.
 pub fn run_helper(anchor: &str) -> i32 {
-    let hud = match MacHud::create("skydrive", anchor) {
+    let hud = match objc2::rc::autoreleasepool(|_| MacHud::create("skydrive", anchor)) {
         Ok(hud) => hud,
         Err(reason) => {
             println!("error: {reason}");

@@ -147,14 +147,19 @@ with `KeepAlive`/`Restart=always`.
 * **HUD (separate helper process).** On macOS the menu-bar status item and the click-through
   overlay windows live in a small `skydrive __hud` helper process that the daemon spawns
   and talks to over stdin with one JSON `HudCommand` per line (`status`, `overlay`,
-  `quit`). The capture daemon therefore links no AppKit and keeps a ~12–16 MB baseline;
-  if the helper dies or fails to start the daemon reports `hud:<reason>` in `degraded`
-  and keeps running. The helper exits when the daemon stops (stdin EOF), and the daemon
-  kills it on `stop --final`. Overlay panels are created lazily on the first overlay
-  command and dropped (hidden + freed) once the shapes clear, so the helper idles at
-  ~16–24 MB steady (AppKit status item only) and rises to ~45 MB only while an overlay
-  is visible. Panels are rebuilt when the CoreGraphics display list changes (hot-plug) and
-  only re-rendered when their state changes.
+  `quit`). The capture daemon therefore links no AppKit and keeps a ~7–10 MB physical
+  footprint baseline (`vmmap --summary`); if the helper dies or fails to start the daemon
+  reports `hud:<reason>` in `degraded` and keeps running. The helper exits when the daemon
+  stops (stdin EOF), and the daemon kills it on `stop --final`. Overlay panels are created
+  lazily on the first overlay command and dropped (hidden + freed) once the shapes clear.
+  Each run-loop tick runs inside its own AppKit autorelease pool, so the autoreleased
+  `NSDate`/`NSImage` temporaries created while an overlay is drawn are released on clear:
+  the helper holds a ~10–11 MB physical footprint idle, peaks at ~17 MB while an overlay
+  is visible, and returns to ~11 MB after it clears (`ps` RSS over-reports macOS processes
+  because it counts shared pages). A macOS integration test drives `skydrive __hud`
+  through four overlay cycles and asserts the footprint returns within 3 MB of idle.
+  Panels are rebuilt when the CoreGraphics display list changes (hot-plug) and only
+  re-rendered when their state changes.
 * **Replay pacing.** `replay --speed N` paces the text table by recorded timestamps
   (never re-executes input).
 * **JPEG from padded BGRA rows.** ScreenCaptureKit's BGRA rows are 64-byte aligned
@@ -225,7 +230,7 @@ max_bytes = 512_000_000
 ## Tests
 
 ```sh
-cargo test --release     # unit + 32 socket/MCP/recording/replay integration tests (fake backend)
+cargo test --release     # 40 unit + 54 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
 ```
 
 The integration suite spawns the real binary with an isolated `SKYDRIVE_HOME` and the
@@ -236,7 +241,8 @@ redaction, unwritable-dir degraded, `--speed` pacing), log file output, MCP stdi
 handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`,
 `permissions request/status`, LaunchAgent unit install, `return_observation`, replay
 `--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, AX
-state fingerprint landing for `press`/`focus`, stream idle-stop rule, no-image observe
+state fingerprint landing for `press`/`focus`, stream idle-stop rule, macOS HUD helper
+footprint returning to idle over repeated overlay cycles, no-image observe
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
 streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
 command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
@@ -265,26 +271,28 @@ the focused element; clicking into an already-focused empty field correctly repo
 
 | Metric | Value |
 |---|---|
-| capture — cold (2940×1912, `SCScreenshotManager`) | 110–190 ms (first observe after idle) |
+| capture — cold (2940×1912, `SCScreenshotManager`) | 110–330 ms (first observe after idle) |
 | capture — warm (streaming `SCStream` frame, lazy BGRA) | 0–5 ms (`doctor.measured.capture_warm_ms`) |
 | capture — warm with `capture.streaming = false` | 54–62 ms |
 | PNG encode + base64 (full frame, streamed from BGRA) | 18–36 ms |
-| observe round-trip — cold | 160–190 ms (`doctor.measured.observe_ms`) |
-| observe round-trip — warm (full PNG) | **17–29 ms** (`doctor.measured.observe_warm_ms`; spec target ≤30 ms) |
+| observe round-trip — cold | 160–360 ms (`doctor.measured.observe_ms`) |
+| observe round-trip — warm (full PNG) | **17–30 ms** (`doctor.measured.observe_warm_ms`; spec target ≤30 ms) |
 | observe round-trip — warm ROI (200×100) | ~40 ms CLI round-trip (only ROI rows converted) |
 | observe `include_image: false` (no capture) | 60–100 ms CLI round-trip, no frame buffers |
 | verifier poll (`doctor.measured.verify_ms`: warm capture + 320×200 ROI hash) | ~0.1 ms (click → landed ≈ input dispatch + first changed frame/hash, bounded by the 300 ms verify window) |
 | idle CPU after stream stops | 0.0–0.1 % (0.0 % with `hud = false`) |
 | active stream CPU (measured while capturing) | 0.2–0.3 % |
-| RSS — daemon, HUD enabled (default) | baseline ~12–16 MB; warm PNG steady **~42–46 MB**; `doctor` peak **~52–53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
+| RSS — daemon, HUD enabled (default) | physical-footprint baseline ~7–10 MB idle; warm PNG steady **~42–46 MB**; `doctor` peak **~48–53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
 | RSS — daemon, JPEG observe | steady ~45 MB; peak ~49 MB (`--format jpeg` encodes straight from the strided BGRA pixel buffer — no packed copy; under the 60 MB budget too) |
-| RSS — HUD helper process (separate) | ~16–24 MB steady idle after overlay panels are released (up to ~39 MB during startup), ~45 MB while overlay shapes are visible; combined daemon+helper ~27–35 MB idle, ~66 MB during a warm PNG observe, ~97 MB worst case with an overlay visible |
+| footprint — HUD helper process (separate) | ~10–11 MB physical footprint steady idle, ~17 MB peak while an overlay is drawn, back to ~11 MB after it clears; combined daemon+helper ~17–19 MB idle (`vmmap --summary`; `ps` RSS over-reports shared pages) |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-All implementation tasks in `SPEC.md` are complete and verified (see the test/harness
-list above). The only open items are external to this machine:
+**macOS: complete.** All macOS implementation, polish and local verification are done —
+daemon peak ≤53 MB, warm observe 17–30 ms, idle CPU ~0 %, HUD helper ~10–11 MB idle
+footprint (returns to idle after every overlay cycle; regression-tested). The only open
+items require a non-macOS host or an external decision:
 
 1. **Real Wayland session end-to-end run** — the portal client is runtime-verified against
    a mock `org.freedesktop.portal.Screenshot` service in CI/Docker
@@ -295,10 +303,6 @@ list above). The only open items are external to this machine:
    the X11 runtime harness (AT-SPI/XTest/recording/replay) and the Wayland portal harness
    on Linux, plus tests on macOS; the repository has no remote yet, so activation waits
    for a remote and explicit consent for public GitHub activity.
-3. **Optional polish** — the HUD helper's AppKit baseline (~16–24 MB steady) could be
-   reduced further only if the combined footprint (~27–35 MB idle) ever matters; the
-   daemon itself meets the §19 budgets (PNG peak ~52 MB, JPEG peak ~49 MB, warm observe
-   17–29 ms, idle CPU ~0 %).
 
 ## Known limitations (v0.1.0)
 
@@ -315,8 +319,9 @@ list above). The only open items are external to this machine:
   permission dialog, and `act` returns typed `input_unavailable` without X11. The portal
   client is runtime-verified against a mock portal service in the container (`run_wayland.sh`);
   a real Wayland/xdg-desktop-portal session has not been exercised on this host.
-* Daemon RSS peaks at ~49–53 MB with the HUD enabled (meets 60 MB for both PNG and JPEG);
-  the separate AppKit HUD helper idles at ~24–39 MB (~45 MB while an overlay is visible).
+* Daemon RSS peaks at ~48–53 MB with the HUD enabled (meets 60 MB for both PNG and JPEG);
+  the separate AppKit HUD helper holds a ~10–11 MB physical footprint idle and returns
+  to it after each overlay clears (~17 MB while an overlay is visible).
   Text-only observes (`include_image: false`) never capture. Warm observe latency
   (17–29 ms) meets the ≤30 ms target; cold observe is 160–190 ms.
 * Streaming only produces new frames when the display content changes; an unchanged

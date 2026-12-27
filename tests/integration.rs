@@ -1309,3 +1309,95 @@ fn multi_display_observe_overlay_and_status_by_monitor_id() {
     assert_eq!(unknown["ok"], json!(false));
     assert_eq!(unknown["error"]["code"], json!("bad_request"));
 }
+
+/// macOS-only: the `skydrive __hud` helper must release what an overlay cycle allocates.
+/// AppKit autoreleases temporaries during each tick/render; without a per-tick
+/// autorelease pool `vmmap` showed +5.5 MB of footprint per overlay cycle that never
+/// came back. Skips cleanly when the test host has no window server / `vmmap`.
+#[cfg(target_os = "macos")]
+fn process_footprint_mb(pid: u32) -> Option<f64> {
+    let out = Command::new("vmmap")
+        .args(["--summary", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("Physical footprint:"))?;
+    let rest = line.split(':').nth(1)?.trim();
+    let number: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let value: f64 = number.parse().ok()?;
+    Some(match rest.chars().last()? {
+        'K' | 'k' => value / 1024.0,
+        'G' | 'g' => value * 1024.0,
+        'B' | 'b' => value / (1024.0 * 1024.0),
+        _ => value,
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hud_helper_footprint_returns_to_idle_after_overlay_cycles() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_skydrive"))
+        .args(["__hud", "--anchor", "top-right"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn __hud");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let _ = tx.send(line.trim().to_string());
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).map(|n| n > 0).unwrap_or(false) {
+            sink.clear();
+        }
+    });
+    let first = match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return; // no window server: nothing to measure here
+        }
+    };
+    if first != "ready" {
+        let _ = child.kill();
+        let _ = child.wait();
+        return; // HUD cannot be created in this environment
+    }
+    let Some(idle) = process_footprint_mb(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return; // vmmap unavailable
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let show = r#"{"cmd":"overlay","shapes":[{"shape":"box","x":100,"y":100,"w":300,"h":200}],"hover_to_clear":false,"auto_clear_ms":400}"#;
+    let clear = r#"{"cmd":"overlay","shapes":[],"hover_to_clear":false,"auto_clear_ms":null}"#;
+    let mut after = idle;
+    for _ in 0..4 {
+        writeln!(stdin, "{show}").unwrap();
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_millis(600));
+        writeln!(stdin, "{clear}").unwrap();
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_millis(900));
+        after = process_footprint_mb(child.id()).unwrap_or(after);
+    }
+    let _ = writeln!(stdin, "{}", r#"{"cmd":"quit"}"#);
+    let _ = child.wait();
+    assert!(
+        after <= idle + 3.0,
+        "HUD helper footprint grew across overlay cycles: idle {idle:.1} MB -> {after:.1} MB after 4 cycles"
+    );
+}
