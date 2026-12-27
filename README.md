@@ -134,6 +134,12 @@ with `KeepAlive`/`Restart=always`.
   or `"space":"norm"`; `auto_clear_ms` and `hover_to_clear` clear them; `shapes: []` clears.
 * **Logging.** `runtime.log = "off" | "stderr" | "file:<path>"` (`SKYDRIVE_LOG` and
   `daemon start --log <spec>` override); stdout stays JSON-RPC-only for `mcp`.
+* **Multi-display.** `monitor_id` selects the display for `desktop_observe`, `desktop_act`
+  and `overlay_annotate`; displays are enumerated live from CoreGraphics, and the HUD
+  helper watches the display list and rebuilds its per-display overlay panels on hot-plug
+  (verified with a virtual 1600×900 monitor created after the daemon started: observe/ROI
+  on the second monitor, and overlay shapes rendered only on the monitor they target).
+  `scripts/macos-virtual-display.m` recreates that virtual monitor for testing.
 * **HUD (separate helper process).** On macOS the menu-bar status item and the click-through
   overlay windows live in a small `skydrive __hud` helper process (AppKit + ~43 MB RSS)
   that the daemon spawns and talks to over stdin with one JSON `HudCommand` per line
@@ -215,8 +221,9 @@ handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`
 state fingerprint landing for `press`/`focus`, stream idle-stop rule, no-image observe
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
 streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
-command JSON roundtrip / disabled-HUD helper-free startup, warm/cold `doctor.measured`
-timings, and doctor permission hints + measured CPU/RSS.
+command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
+for observe/ROI/overlay, warm/cold `doctor.measured` timings, and doctor permission hints
++ measured CPU/RSS.
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
@@ -254,22 +261,22 @@ the focused element; clicking into an already-focused empty field correctly repo
 
 ## Remaining work
 
-1. **Combined memory footprint** — the daemon process now peaks at ~53 MB with the HUD
-   enabled (meets the §19 60 MB budget: ~16 MB baseline, ~46 MB steady during PNG
-   observes, ~24 MB idle after the stream stops) because the AppKit HUD moved into the
+1. **Combined memory footprint** — the daemon process peaks at ~53 MB with the HUD
+   enabled (meets the §19 60 MB budget: ~12–16 MB baseline, ~42–46 MB steady during PNG
+   observes, ~24 MB idle after the stream stops) because the AppKit HUD lives in the
    `skydrive __hud` helper (~43 MB) and jemalloc returns freed buffers promptly. Combined
-   daemon+helper RSS is ~90–96 MB; next: shrink the helper (NSStatusItem-only or an
+   daemon+helper RSS is ~90–96 MB; next: shrink the helper (NSStatusItem-only or
    overlay-only helper) if the combined figure matters, and re-check JPEG peak under
    jemalloc (row-padded BGRA packing adds ~22 MB).
-
-2. **Linux AT-SPI runtime validation** — implemented over D-Bus and compile-checked for
-   `x86_64-unknown-linux-gnu`; needs a run on a real X11 desktop with `at-spi2-core`.
-3. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is implemented (PNG decode + portal Response handling, compile-checked only); validate on a real Wayland session, and consider a ScreenCast + PipeWire stream if non-interactive captures are needed.
-   → `ScreenShot2` (Wayland without X11 reports `no_display`; `act` already returns
-   `input_unavailable`).
-4. **Live multi-display overlay verification** — per-screen overlay panels and
-   `monitor_id` targeting are implemented; needs 2+ displays to verify.
-5. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
+2. **Linux AT-SPI + X11 runtime validation** — AT-SPI2 semantics, X11 capture and XTest
+   input are implemented and compile-checked for `x86_64-unknown-linux-gnu`; they need a
+   run on a real X11 desktop with `at-spi2-core`. (The Docker CLI is installed on this
+   host but its daemon is not running, so container validation is still pending.)
+3. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is
+   implemented (PNG decode + portal Response handling, compile-checked only); validate on
+   a real Wayland session with `xdg-desktop-portal`, and consider a ScreenCast + PipeWire
+   stream if non-interactive captures are needed.
+4. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
    when desired (no public GitHub activity without explicit consent).
 
 ## Known limitations (v0.1.0)

@@ -13,6 +13,7 @@ use objc2_app_kit::{
     NSImageView, NSMenu, NSMenuItem, NSPanel, NSScreen, NSSquareStatusItemLength, NSStatusBar,
     NSStatusBarButton, NSStatusItem, NSWindowStyleMask,
 };
+use objc2_core_graphics::{CGDisplayBounds, CGGetOnlineDisplayList, CGMainDisplayID};
 use objc2_foundation::{NSData, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
 use crate::daemon::hud::{HudCommand, OverlayShape, OverlayState};
@@ -30,6 +31,7 @@ pub struct MacHud {
     status_line: Retained<NSMenuItem>,
     overlay_screens: Vec<OverlayScreen>,
     main_top: f64,
+    mtm: MainThreadMarker,
 }
 
 // Embedded menu-bar icon: the Gemini-generated cloud creature from the user's
@@ -50,10 +52,10 @@ impl MacHud {
             // the window server and the status item/overlay windows become visible.
             let app = NSApplication::sharedApplication(mtm);
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-            let screen = NSScreen::mainScreen(mtm)
-                .ok_or_else(|| "no screen available for HUD".to_string())?;
-            let frame = screen.frame();
-            let main_top = frame.origin.y + frame.size.height;
+            let (main_top, frames) = screen_layout(mtm);
+            if frames.is_empty() {
+                return Err("no screen available for HUD".to_string());
+            }
 
             // Menu-bar status item: the embedded icon as a template image that
             // adapts to light/dark menu bars.
@@ -87,33 +89,7 @@ impl MacHud {
 
             // One full-screen transparent click-through overlay per display so shapes
             // render on every monitor, not just the primary one.
-            let screens = NSScreen::screens(mtm);
-            let mut overlay_screens = Vec::new();
-            for i in 0..screens.count() {
-                let screen = screens.objectAtIndex(i);
-                let frame = screen.frame();
-                let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
-                    mtm.alloc(),
-                    frame,
-                    NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-                    NSBackingStoreType::Buffered,
-                    false,
-                );
-                panel.setLevel(25); // NSStatusWindowLevel
-                panel.setIgnoresMouseEvents(true);
-                panel.setOpaque(false);
-                panel.setHasShadow(false);
-                panel.setHidesOnDeactivate(false);
-                panel.setBackgroundColor(Some(&NSColor::clearColor()));
-                let view: Retained<NSImageView> = NSImageView::initWithFrame(
-                    mtm.alloc(),
-                    NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
-                );
-                view.setEditable(false);
-                panel.setContentView(Some(&view));
-                panel.orderOut(None);
-                overlay_screens.push(OverlayScreen { frame, panel, view });
-            }
+            let overlay_screens = build_overlay_screens(mtm, &frames);
 
             Ok(Self {
                 status_bar,
@@ -122,8 +98,36 @@ impl MacHud {
                 status_line,
                 overlay_screens,
                 main_top,
+                mtm,
             })
         }
+    }
+
+    /// Rebuild the per-display overlay panels when the screen configuration changes
+    /// (display hot-plug). Returns true when the screens changed.
+    fn refresh_screens(&mut self) -> bool {
+        let (main_top, frames) = screen_layout(self.mtm);
+        let same = frames.len() == self.overlay_screens.len()
+            && frames
+                .iter()
+                .zip(self.overlay_screens.iter())
+                .all(|(f, s)| {
+                    f.origin.x == s.frame.origin.x
+                        && f.origin.y == s.frame.origin.y
+                        && f.size.width == s.frame.size.width
+                        && f.size.height == s.frame.size.height
+                });
+        if same {
+            return false;
+        }
+        for screen in &self.overlay_screens {
+            unsafe {
+                screen.panel.orderOut(None);
+            }
+        }
+        self.overlay_screens = build_overlay_screens(self.mtm, &frames);
+        self.main_top = main_top;
+        true
     }
 
     /// Pump the main-thread run loop from HUD commands (used by the helper process).
@@ -163,6 +167,10 @@ impl MacHud {
             }
             if !running {
                 break;
+            }
+            if self.refresh_screens() {
+                // Screen layout changed (hot-plug): force a repaint on the new layout.
+                overlay.version += 1;
             }
             self.pump(&mut overlay, &mut last_version);
             // Idle cheaply: wake 2x/s when nothing is drawn, 20x/s while shapes are
@@ -288,6 +296,77 @@ pub fn run_helper(anchor: &str) -> i32 {
     });
     hud.run_commands(rx);
     0
+}
+
+/// Current display layout as AppKit-style screen frames (bottom-left origin) plus the
+/// main screen height. Uses CoreGraphics' live display list so hot-plugged displays
+/// (and virtual displays) are seen without waiting for AppKit's cached NSScreen list.
+fn screen_layout(mtm: MainThreadMarker) -> (f64, Vec<NSRect>) {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    let err = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err.0 == 0 && count > 0 {
+        let main_height = unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.height;
+        let mut frames = Vec::new();
+        for &id in ids.iter().take(count as usize) {
+            let bounds = unsafe { CGDisplayBounds(id) };
+            frames.push(NSRect {
+                origin: NSPoint {
+                    x: bounds.origin.x,
+                    y: main_height - bounds.origin.y - bounds.size.height,
+                },
+                size: NSSize {
+                    width: bounds.size.width,
+                    height: bounds.size.height,
+                },
+            });
+        }
+        return (main_height, frames);
+    }
+    // Fallback to NSScreen when CoreGraphics enumeration is unavailable.
+    let mut frames = Vec::new();
+    let screens = NSScreen::screens(mtm);
+    for i in 0..screens.count() {
+        frames.push(screens.objectAtIndex(i).frame());
+    }
+    let main_top = NSScreen::mainScreen(mtm)
+        .map(|screen| {
+            let frame = screen.frame();
+            frame.origin.y + frame.size.height
+        })
+        .unwrap_or(0.0);
+    (main_top, frames)
+}
+
+fn build_overlay_screens(mtm: MainThreadMarker, frames: &[NSRect]) -> Vec<OverlayScreen> {
+    let mut overlay_screens = Vec::new();
+    for &frame in frames {
+        let panel: Retained<NSPanel> = unsafe {
+            NSPanel::initWithContentRect_styleMask_backing_defer(
+                mtm.alloc(),
+                frame,
+                NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        panel.setLevel(25); // NSStatusWindowLevel
+        panel.setIgnoresMouseEvents(true);
+        panel.setOpaque(false);
+        panel.setHasShadow(false);
+        panel.setHidesOnDeactivate(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        let view: Retained<NSImageView> = unsafe {
+            NSImageView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), frame.size))
+        };
+        view.setEditable(false);
+        panel.setContentView(Some(&view));
+        unsafe {
+            panel.orderOut(None);
+        }
+        overlay_screens.push(OverlayScreen { frame, panel, view });
+    }
+    overlay_screens
 }
 
 /// True when any shape's bounding box overlaps the screen (NSRect in AppKit coords).

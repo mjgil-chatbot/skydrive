@@ -1235,3 +1235,77 @@ fn observe_without_image_skips_capture_and_survives_capture_denied() {
     assert_eq!(denied["ok"], json!(false));
     assert_eq!(denied["error"]["code"], json!("capture_denied"));
 }
+
+#[test]
+fn multi_display_observe_overlay_and_status_by_monitor_id() {
+    let displays = json!([
+        {"monitor_id": "m0", "display_id": "d0", "width": 800, "height": 600, "scale": 1.0, "origin_x": 0.0, "origin_y": 0.0, "primary": true},
+        {"monitor_id": "m1", "display_id": "d1", "width": 400, "height": 300, "scale": 1.0, "origin_x": 800.0, "origin_y": 0.0, "primary": false}
+    ]);
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_DISPLAYS", &displays.to_string());
+    h.start_daemon();
+
+    let status = h.run_json(&["daemon", "status"]);
+    let listed = status["displays"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1]["monitor_id"], json!("m1"));
+    assert_eq!(listed[1]["width"], json!(400));
+    assert_eq!(listed[1]["origin_x"], json!(800.0));
+
+    // Default observe selects the monitor under the pointer (primary / origin 0,0).
+    let primary = h.run_json(&["observe", "--json"]);
+    assert_eq!(primary["monitor_id"], json!("m0"));
+    assert_eq!(primary["image"]["width"], json!(800));
+
+    // Explicit monitor_id selects the second monitor and returns its pixels.
+    let second = h.run_json(&["observe", "--json", "--monitor", "m1"]);
+    assert_eq!(second["ok"], json!(true));
+    assert_eq!(second["monitor_id"], json!("m1"));
+    assert_eq!(second["image"]["width"], json!(400));
+    assert_eq!(second["image"]["height"], json!(300));
+    assert_eq!(second["image"]["origin_x"], json!(800.0));
+
+    // ROI coordinates are relative to the selected monitor's screenshot pixels.
+    let roi = h.run_json(&[
+        "observe",
+        "--json",
+        "--monitor",
+        "m1",
+        "--roi",
+        "10,20,50,40",
+    ]);
+    assert_eq!(roi["ok"], json!(true));
+    assert_eq!(roi["monitor_id"], json!("m1"));
+    assert_eq!(roi["image"]["width"], json!(50));
+    assert_eq!(roi["image"]["height"], json!(40));
+    assert_eq!(roi["image"]["roi_origin"], json!([10, 20]));
+    let too_big = h.run_json(&[
+        "observe",
+        "--json",
+        "--monitor",
+        "m1",
+        "--roi",
+        "380,280,50,40",
+    ]);
+    assert_eq!(too_big["ok"], json!(false));
+
+    // An action on a ref resolves that ref's element (frames are in monitor px).
+    h.run_json(&["observe", "--json", "--monitor", "m0"]);
+    let clicked = h.run_json(&["act", r#"{"click":{"target":{"ref":"e2"}}}"#]);
+    assert_eq!(clicked["landed"], json!(true));
+
+    // Overlay annotation accepts the second monitor id.
+    let overlay = send_raw(
+        &h,
+        "overlay_annotate",
+        json!({"monitor_id": "m1", "shapes": [{"circle": {"x": 200, "y": 150, "r": 20}}], "auto_clear_ms": 1000}),
+    );
+    assert_eq!(overlay["ok"], json!(true));
+    assert_eq!(overlay["monitor_id"], json!("m1"));
+    assert_eq!(overlay["shapes"], json!(1));
+
+    // Unknown monitor ids are rejected for observe/act.
+    let unknown = h.run_json(&["observe", "--json", "--monitor", "nope"]);
+    assert_eq!(unknown["ok"], json!(false));
+    assert_eq!(unknown["error"]["code"], json!("bad_request"));
+}
