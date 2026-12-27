@@ -1696,3 +1696,21 @@ fn cli_events_from_log_prints_persisted_lines() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\"kind\":\"observe\""), "stdout: {text}");
 }
+
+#[test]
+fn act_invalidates_the_warm_capture_cache() {
+    let h = Harness::new();
+    let log = h.path("actions.log");
+    let h = h.with_env("SKYDRIVE_FAKE_LOG", log.to_str().unwrap());
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({"wait": {"ms": 5}, "verify": false}).to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("\"action\":\"invalidate_frame_cache\""),
+        "actions log: {logged}"
+    );
+}

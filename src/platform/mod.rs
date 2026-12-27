@@ -343,6 +343,10 @@ pub trait Backend: Send {
             ),
         ))
     }
+    /// Drop any cached warm-capture frame because the screen changed (input action).
+    /// The next capture waits for a fresh stream frame or falls back to a screenshot.
+    fn invalidate_frame_cache(&self) {}
+
     /// Launch an application if needed and bring it to the front.
     fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
         Err(ApiError::new(

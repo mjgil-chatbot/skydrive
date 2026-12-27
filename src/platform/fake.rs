@@ -394,6 +394,10 @@ impl Backend for FakeBackend {
         Ok(self.elements())
     }
 
+    fn invalidate_frame_cache(&self) {
+        self.log(json!({"action": "invalidate_frame_cache"}));
+    }
+
     fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
         self.activate_for(selector, "activate_app")
     }

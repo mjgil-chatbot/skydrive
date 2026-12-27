@@ -317,6 +317,14 @@ impl Backend for MacBackend {
         resolve_focused_window()
     }
 
+    fn invalidate_frame_cache(&self) {
+        if let Ok(guard) = self.stream.lock() {
+            if let Some(session) = guard.as_ref() {
+                *session.shared.latest.lock().unwrap() = None;
+            }
+        }
+    }
+
     fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
         match app {
             Some(filter) => {

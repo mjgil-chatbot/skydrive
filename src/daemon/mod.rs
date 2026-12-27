@@ -913,6 +913,9 @@ impl Daemon {
             .all(|r| r.error.is_none() && r.landed != Some(false));
         let any_change = results.iter().any(|r| r.landed == Some(true));
 
+        // The screen changed during the steps: drop the cached warm frame so a
+        // post-action observation cannot return the pre-action image.
+        self.backend.invalidate_frame_cache();
         let active_window = self.backend.active_window();
         let mut body = serde_json::Map::new();
         body.insert("landed".into(), json!(landed_all));

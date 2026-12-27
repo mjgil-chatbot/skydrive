@@ -128,6 +128,10 @@ with `KeepAlive`/`Restart=always`.
   A `wait` action (`{"ms":n}`, ≤ 2 s) sleeps inside a batch, and `return_observation` waits
   `settle_ms` (default 120 ms, max 2 s) before capturing so the frame reflects the repainted UI.
   Replies publish per-step and total `elapsed_ms`.
+* **Fresh frames after actions.** Any `desktop_act` batch invalidates the warm `SCStream`
+  frame cache, so a following `desktop_observe` (or `return_observation`) waits for a new
+  stream frame (or falls back to a screenshot) instead of returning the pre-action image —
+  this used to make two different browser tabs return byte-identical JPEGs.
 * **Diagnosable after the fact.** Every event-ring fact is appended to `<data>/events.jsonl`
   (default on, `[runtime] events_log`; ~2 MB rotation, no images or typed text) with
   `active_window`/`focused_window` on observations and `action`/`elapsed_ms` on actions;
@@ -254,7 +258,7 @@ max_bytes = 512_000_000
 ## Tests
 
 ```sh
-cargo test --release     # 47 unit + 67 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
+cargo test --release     # 47 unit + 68 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
 ```
 
 The integration suite spawns the real binary with an isolated `SKYDRIVE_HOME` and the
@@ -269,8 +273,8 @@ state fingerprint landing for `press`/`focus`, stream idle-stop rule, macOS HUD 
 footprint returning to idle over repeated overlay cycles, `active_window`/`focused_window`
 reporting and mismatch/no-focused degraded markers, app-targeted observe and
 activate_app/open_app/wait actions, per-step and total `elapsed_ms`, settle-delayed
-`return_observation`, `[observe]` config defaults, persisted `events.jsonl`
-(+ `events --from-log`), no-image observe
+`return_observation`, warm-capture cache invalidation after actions, `[observe]` config
+defaults, persisted `events.jsonl` (+ `events --from-log`), no-image observe
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
 streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
 command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
