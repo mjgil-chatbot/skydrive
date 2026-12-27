@@ -268,10 +268,13 @@ the focused element; clicking into an already-focused empty field correctly repo
    daemon+helper RSS is ~90–96 MB; next: shrink the helper (NSStatusItem-only or
    overlay-only helper) if the combined figure matters, and re-check JPEG peak under
    jemalloc (row-padded BGRA packing adds ~22 MB).
-2. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is
-   implemented (PNG decode + portal Response handling, compile-checked only); validate on
-   a real Wayland session with `xdg-desktop-portal`, and consider a ScreenCast + PipeWire
-   stream if non-interactive captures are needed.
+2. **Wayland end-to-end validation** — the portal client (request/Response handle, PNG
+   decode, cancel → `capture_denied`, `input_unavailable`) is runtime-verified in
+   `scripts/linux-runtime-test/run_wayland.sh` against a mock `org.freedesktop.portal.Screenshot`
+   service (the headless container's xdg-desktop-portal-wlr does not export the
+   Screenshot portal). Validate against a real Wayland session + `xdg-desktop-portal`,
+   and consider a ScreenCast + PipeWire stream (the container portal does export
+   ScreenCast) if non-interactive captures are needed.
 3. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
    when desired (no public GitHub activity without explicit consent).
 
@@ -287,8 +290,9 @@ the focused element; clicking into an already-focused empty field correctly repo
   not been tried on a physical Linux desktop yet.
 * Wayland capture uses the single-shot `org.freedesktop.portal.Screenshot` portal (PNG
   file URI) rather than a ScreenCast + PipeWire stream; each capture may show the portal
-  permission dialog, and `act` returns typed `input_unavailable` without X11. It is
-  compile-checked for `x86_64-unknown-linux-gnu` only (no Wayland session on this host).
+  permission dialog, and `act` returns typed `input_unavailable` without X11. The portal
+  client is runtime-verified against a mock portal service in the container (`run_wayland.sh`);
+  a real Wayland/xdg-desktop-portal session has not been exercised on this host.
 * Daemon RSS peaks at ~53 MB with the HUD enabled (meets 60 MB); the separate AppKit HUD
   helper adds ~43 MB. Text-only observes (`include_image: false`) never capture. Warm
   observe latency (17–29 ms) meets the ≤30 ms target; cold observe is 160–190 ms. JPEG

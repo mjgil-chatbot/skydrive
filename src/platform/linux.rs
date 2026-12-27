@@ -259,7 +259,11 @@ fn modifier_by_name(m: Modifier) -> Option<u32> {
 
 impl Backend for LinuxBackend {
     fn name(&self) -> &'static str {
-        "linux-x11"
+        if self.is_wayland() {
+            "linux-wayland"
+        } else {
+            "linux-x11"
+        }
     }
 
     fn capabilities(&self) -> Capabilities {
