@@ -157,6 +157,11 @@ with `KeepAlive`/`Restart=always`.
   only re-rendered when their state changes.
 * **Replay pacing.** `replay --speed N` paces the text table by recorded timestamps
   (never re-executes input).
+* **JPEG from padded BGRA rows.** ScreenCaptureKit's BGRA rows are 64-byte aligned
+  (11776 bytes for 2940 px vs 11760 used); JPEG encoding implements `jpeg_encoder::ImageBuffer`
+  over the locked pixel buffer so the padded stride is handled row-by-row without packing
+  a 22.5 MB contiguous copy (peak RSS for `--format jpeg` dropped from ~63 MB to ~49 MB,
+  byte-identical output to the RGBA path).
 * **macOS allocator.** The binary uses jemalloc (`dirty_decay_ms:0`) on macOS because
   system malloc caches multi-MB PNG/base64 buffers in its large zone and grew RSS by
   ~5–10 MB per observe even after the buffers were freed.
@@ -232,7 +237,8 @@ state fingerprint landing for `press`/`focus`, stream idle-stop rule, no-image o
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
 streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
 command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
-for observe/ROI/overlay, warm/cold `doctor.measured` timings, doctor permission hints +
+for observe/ROI/overlay, strided BGRA JPEG parity with the RGBA encoder (padded and
+unpadded strides), warm/cold `doctor.measured` timings, doctor permission hints +
 measured CPU/RSS, and container runtime harnesses for Linux X11/AT-SPI (`run.sh`) and the
 Wayland portal client (`run_wayland.sh`).
 
@@ -266,19 +272,17 @@ the focused element; clicking into an already-focused empty field correctly repo
 | idle CPU after stream stops | 0.0–0.1 % (0.0 % with `hud = false`) |
 | active stream CPU (measured while capturing) | 0.2–0.3 % |
 | RSS — daemon, HUD enabled (default) | baseline ~12–16 MB; warm PNG steady **~42–46 MB**; `doctor` peak **~52–53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
-| RSS — daemon, JPEG observe | steady ~41 MB; peak ~63 MB (packs row-padded BGRA for `jpeg-encoder`) |
+| RSS — daemon, JPEG observe | steady ~45 MB; peak ~49 MB (`--format jpeg` encodes straight from the strided BGRA pixel buffer — no packed copy; under the 60 MB budget too) |
 | RSS — HUD helper process (separate) | ~24–39 MB idle (lazy overlay panels dropped when cleared), ~45 MB while overlay shapes are visible; combined daemon+helper ~37–53 MB idle, ~66 MB during a warm PNG observe, ~97 MB worst case with an overlay visible |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-1. **Memory polish** — the daemon peaks at ~52 MB with the HUD enabled (meets the §19
-   60 MB budget) and the lazy-panel HUD helper idles at ~24–39 MB (~45 MB only while
-   overlay shapes are visible; it drops to ~24 MB after the first overlay is cleared).
-   Remaining: JPEG observes peak at ~63 MB transiently (row-padded BGRA packing for
-   `jpeg-encoder`), and the helper's AppKit status-item baseline (~24–39 MB) is the
-   largest remaining non-daemon cost — shrink further only if the combined figure
-   matters.
+1. **Helper footprint** — the daemon now meets the §19 60 MB budget for both formats
+   (PNG peak ~52 MB, JPEG peak ~49 MB, warm observe 17–29 ms, idle CPU ~0 %) and the
+   lazy-panel HUD helper idles at ~24–39 MB (~45 MB only while overlay shapes are
+   visible). The helper's AppKit status-item baseline is the largest remaining non-daemon
+   cost — shrink further only if the combined figure (~37–53 MB idle) matters.
 
 2. **Wayland end-to-end validation** — the portal client (request/Response handle, PNG
    decode, cancel → `capture_denied`, `input_unavailable`) is runtime-verified in
@@ -305,10 +309,10 @@ the focused element; clicking into an already-focused empty field correctly repo
   permission dialog, and `act` returns typed `input_unavailable` without X11. The portal
   client is runtime-verified against a mock portal service in the container (`run_wayland.sh`);
   a real Wayland/xdg-desktop-portal session has not been exercised on this host.
-* Daemon RSS peaks at ~53 MB with the HUD enabled (meets 60 MB); the separate AppKit HUD
-  helper adds ~43 MB. Text-only observes (`include_image: false`) never capture. Warm
-  observe latency (17–29 ms) meets the ≤30 ms target; cold observe is 160–190 ms. JPEG
-  observes pack row-padded BGRA when the pixel buffer stride has padding.
+* Daemon RSS peaks at ~49–53 MB with the HUD enabled (meets 60 MB for both PNG and JPEG);
+  the separate AppKit HUD helper idles at ~24–39 MB (~45 MB while an overlay is visible).
+  Text-only observes (`include_image: false`) never capture. Warm observe latency
+  (17–29 ms) meets the ≤30 ms target; cold observe is 160–190 ms.
 * Streaming only produces new frames when the display content changes; an unchanged
   screen returns the most recent frame (correct, but timestamps aren't tracked).
 * `focused` prefers an element's own `AXFocused` flag and otherwise appends the system

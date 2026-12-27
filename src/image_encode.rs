@@ -70,59 +70,69 @@ fn encode_png_bgra(frame: &Frame) -> Result<Vec<u8>, ApiError> {
     out.ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "frame has no pixel data"))
 }
 
-/// JPEG directly from the locked BGRA buffer (`ColorType::Bgra`); packs rows only when
-/// the source has row padding.
-fn encode_bgra_jpeg_slice(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    if width > u16::MAX as u32 || height > u16::MAX as u32 {
-        return Err("image too large for JPEG".to_string());
+/// Row-strided BGRA image buffer for `jpeg-encoder` (no packed copy): ScreenCaptureKit's
+/// CVPixelBuffer rows are 64-byte aligned/padded (e.g. 11776 bytes for 2940 px), so
+/// encoding straight from the locked buffer needs stride-aware row access.
+struct StridedBgraJpeg<'a> {
+    data: &'a [u8],
+    width: u16,
+    height: u16,
+    row_bytes: usize,
+}
+
+impl jpeg_encoder::ImageBuffer for StridedBgraJpeg<'_> {
+    fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType {
+        // Matches `ColorType::Bgra`: BGR pixels converted to YCbCr in the JFIF file.
+        jpeg_encoder::JpegColorType::Ycbcr
     }
-    jpeg_encoder::Encoder::new(out, 85)
-        .encode(
-            data,
-            width as u16,
-            height as u16,
-            jpeg_encoder::ColorType::Bgra,
-        )
-        .map_err(|e| format!("jpeg encode failed: {e}"))
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let row_len = self.width as usize * 4;
+        let start = y as usize * self.row_bytes;
+        let row = &self.data[start..start + row_len];
+        for chunk in row.chunks_exact(4) {
+            let (luma, cb, cr) = jpeg_encoder::rgb_to_ycbcr(chunk[2], chunk[1], chunk[0]);
+            buffers[0].push(luma);
+            buffers[1].push(cb);
+            buffers[2].push(cr);
+        }
+    }
 }
 
 fn encode_jpeg_bgra(frame: &Frame) -> Result<Vec<u8>, ApiError> {
     let source = source_or_err(frame)?;
     let width = frame.width;
     let height = frame.height;
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err(ApiError::bad_request("image too large for JPEG"));
+    }
     let row_len = width as usize * 4;
     let mut out = Vec::new();
     let mut error: Option<String> = None;
     let mut done = false;
-    let mut packed: Option<Vec<u8>> = None;
     source
         .with_bgra(&mut |data, row_bytes| {
             if row_bytes < row_len || data.len() < row_bytes * height as usize {
                 error = Some("BGRA buffer is smaller than the frame".to_string());
                 return;
             }
-            if row_bytes == row_len {
-                match encode_bgra_jpeg_slice(
-                    &data[..row_len * height as usize],
-                    width,
-                    height,
-                    &mut out,
-                ) {
-                    Ok(()) => done = true,
-                    Err(e) => error = Some(e),
-                }
-            } else {
-                let mut buf = vec![0u8; row_len * height as usize];
-                for y in 0..height as usize {
-                    buf[y * row_len..(y + 1) * row_len]
-                        .copy_from_slice(&data[y * row_bytes..y * row_bytes + row_len]);
-                }
-                packed = Some(buf);
+            let image = StridedBgraJpeg {
+                data,
+                width: width as u16,
+                height: height as u16,
+                row_bytes,
+            };
+            match jpeg_encoder::Encoder::new(&mut out, 85).encode_image(image) {
+                Ok(()) => done = true,
+                Err(e) => error = Some(format!("jpeg encode failed: {e}")),
             }
         })
         .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, e))?;
@@ -130,9 +140,10 @@ fn encode_jpeg_bgra(frame: &Frame) -> Result<Vec<u8>, ApiError> {
         return Err(ApiError::bad_request(error));
     }
     if !done {
-        let buf = packed
-            .ok_or_else(|| ApiError::new(ErrorCode::CaptureDenied, "frame has no pixel data"))?;
-        encode_bgra_jpeg_slice(&buf, width, height, &mut out).map_err(ApiError::bad_request)?;
+        return Err(ApiError::new(
+            ErrorCode::CaptureDenied,
+            "frame has no pixel data",
+        ));
     }
     Ok(out)
 }
