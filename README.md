@@ -188,6 +188,7 @@ with `KeepAlive`/`Restart=always`.
 | Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree with names/labels/values, `press`=`Action.DoAction`, `focus`=`Component.GrabFocus`) — runtime-verified in a container (`scripts/linux-runtime-test`: Xvfb + GTK3 fixture: press, XTest type, focused value) |
 | Linux Wayland (no X11) | — | — | `no_display` |
 | Test / CI | `SKYDRIVE_BACKEND=fake` deterministic backend | recorded to `SKYDRIVE_FAKE_LOG` | fixture JSON |
+| CI (`.woodpecker.yml`) | `test-linux` (`cargo test --release --locked`), `linux-x11-runtime` (Xvfb + AT-SPI2 + GTK fixture), `wayland-portal-runtime` (mock portal), `test-macos` | — | — |
 
 Permissions: grant **Screen Recording** and **Accessibility** to the `skydrive` binary
 itself (the daemon), not to the terminal.
@@ -291,8 +292,11 @@ the focused element; clicking into an already-focused empty field correctly repo
    Screenshot portal). Validate against a real Wayland session + `xdg-desktop-portal`,
    and consider a ScreenCast + PipeWire stream (the container portal does export
    ScreenCast) if non-interactive captures are needed.
-3. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
-   when desired (no public GitHub activity without explicit consent).
+3. **CI activation** — `.woodpecker.yml` now runs `cargo test --release --locked` on Linux
+   and macOS plus the two container runtime harnesses (`linux-x11-runtime`,
+   `wayland-portal-runtime`, see `scripts/linux-runtime-test/README.md`); the repo has no
+   remote yet, publish/activate when desired (no public GitHub activity without explicit
+   consent).
 
 ## Known limitations (v0.1.0)
 

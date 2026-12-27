@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Wayland portal-client runtime test (no compositor): mock Screenshot portal service.
 set -euo pipefail
-BIN="${SKYDRIVE_BIN:-/build/release/skydrive}"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="${SKYDRIVE_BIN:-$DIR/../../target/release/skydrive}"
 export SKYDRIVE_HOME=/tmp/sdhome-wl
 export SKYDRIVE_HUD=0
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 unset DISPLAY
 rm -rf "$SKYDRIVE_HOME"
 
-python3 /src/scripts/linux-runtime-test/mock_portal.py > /tmp/mock_portal.log 2>&1 &
+python3 "$DIR/mock_portal.py" > /tmp/mock_portal.log 2>&1 &
 MOCK_PID=$!
 trap 'kill $MOCK_PID ${MOCK2_PID:-} 2>/dev/null || true' EXIT
 for _ in $(seq 1 50); do grep -q MOCK_PORTAL_READY /tmp/mock_portal.log 2>/dev/null && break; sleep 0.1; done
@@ -62,7 +63,7 @@ PY
 echo "== portal cancel -> capture_denied =="
 kill "$MOCK_PID" 2>/dev/null || true
 sleep 0.3
-MOCK_PORTAL_RESPONSE=1 python3 /src/scripts/linux-runtime-test/mock_portal.py > /tmp/mock_portal2.log 2>&1 &
+MOCK_PORTAL_RESPONSE=1 python3 "$DIR/mock_portal.py" > /tmp/mock_portal2.log 2>&1 &
 MOCK2_PID=$!
 for _ in $(seq 1 50); do grep -q MOCK_PORTAL_READY /tmp/mock_portal2.log 2>/dev/null && break; sleep 0.1; done
 "$BIN" observe --json > /tmp/wl-cancel.json || true

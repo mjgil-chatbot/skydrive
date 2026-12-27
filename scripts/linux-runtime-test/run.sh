@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs inside the Linux container: Xvfb + GTK fixture + skydrive daemon.
 set -euo pipefail
-BIN="${SKYDRIVE_BIN:-/build/release/skydrive}"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="${SKYDRIVE_BIN:-$DIR/../../target/release/skydrive}"
 export DISPLAY=:99
 export SKYDRIVE_HOME=/tmp/sdhome
 export SKYDRIVE_HUD=0
@@ -15,7 +16,7 @@ sleep 1
 echo "== X11 =="
 xdpyinfo | grep -E "^dimensions|XTEST" || true
 
-python3 /src/scripts/linux-runtime-test/fixture.py >/tmp/app.log 2>&1 &
+python3 "$DIR/fixture.py" >/tmp/app.log 2>&1 &
 APP_PID=$!
 for _ in $(seq 1 50); do grep -q APP_READY /tmp/app.log 2>/dev/null && break; sleep 0.1; done
 echo "== fixture =="; head -2 /tmp/app.log
