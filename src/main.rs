@@ -8,6 +8,17 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use skydrive::api::*;
+
+// macOS malloc caches multi-MB PNG/base64 buffers in its large zone and grows RSS
+// ~5-10 MB per observe; jemalloc with decay 0 returns freed pages promptly.
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(target_os = "macos")]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: &[u8] = b"dirty_decay_ms:0,muzzy_decay_ms:0\0";
 use skydrive::config::Config;
 use skydrive::daemon::server;
 use skydrive::paths;
@@ -113,6 +124,12 @@ enum Commands {
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// Internal: macOS HUD helper process spawned by the daemon
+    #[command(name = "__hud", hide = true)]
+    HudHelper {
+        #[arg(long, default_value = "top-right")]
+        anchor: String,
     },
     /// macOS permissions: request (pop the prompts / add to System Settings) or status
     Permissions {
@@ -508,6 +525,18 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             let _ = json;
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(0)
+        }
+        Commands::HudHelper { anchor } => {
+            #[cfg(target_os = "macos")]
+            {
+                return Ok(skydrive::daemon::hud_macos::run_helper(&anchor));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = anchor;
+                println!("error: hud helper is macOS-only");
+                Ok(0)
+            }
         }
         Commands::Permissions { cmd } => match cmd {
             PermissionsCmd::Request { json: _ } => {

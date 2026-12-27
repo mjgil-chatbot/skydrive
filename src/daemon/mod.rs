@@ -17,10 +17,9 @@ use serde_json::{Value, json};
 use crate::api::*;
 use crate::config::Config;
 use crate::coords::{
-    MAX_STEPS, crop_rgba, global_points_to_px, hash_bytes, px_to_global_points, resolve_coord,
-    validate_roi,
+    MAX_STEPS, global_points_to_px, hash_bytes, px_to_global_points, resolve_coord, validate_roi,
 };
-use crate::daemon::hud::{Hud, HudServer};
+use crate::daemon::hud::Hud;
 use crate::keys::{Chord, parse_chord};
 use crate::paths;
 use crate::platform::{Backend, DisplayInfo, Frame, default_backend};
@@ -94,8 +93,7 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Must be called on the process main thread (the HUD overlay lives there).
-    pub fn new(cfg: Config) -> (Self, Option<HudServer>) {
+    pub fn new(cfg: Config) -> Self {
         let recorder = Recorder::new(cfg.record.clone());
         let mut backend = default_backend();
         backend.configure(&cfg);
@@ -105,7 +103,7 @@ impl Daemon {
             ui.hud = false;
             ui.hud_style = "off".into();
         }
-        let (hud, hud_server) = Hud::new(&ui);
+        let hud = Hud::new(&ui);
         let mut daemon = Self {
             backend,
             control: Arc::new(Control::default()),
@@ -125,7 +123,7 @@ impl Daemon {
             socket_path: paths::socket_path().display().to_string(),
         };
         daemon.emit(FactKind::Start, None, None, None, None, None);
-        (daemon, hud_server)
+        daemon
     }
 
     fn emit(

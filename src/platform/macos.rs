@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AllocAnyThread, AnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
@@ -21,12 +21,11 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize,
 };
 use objc2_core_graphics::{
-    CGDataProvider, CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode,
-    CGDisplayModeGetHeight, CGDisplayModeGetPixelHeight, CGDisplayModeGetPixelWidth,
-    CGDisplayModeGetWidth, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventField,
-    CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
-    CGGetOnlineDisplayList, CGImage, CGMainDisplayID, CGMouseButton,
-    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetHeight,
+    CGDisplayModeGetPixelHeight, CGDisplayModeGetPixelWidth, CGDisplayModeGetWidth,
+    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventField, CGEventFlags, CGEventSource,
+    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGGetOnlineDisplayList, CGMainDisplayID,
+    CGMouseButton, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
     CGWarpMouseCursorPosition,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};

@@ -279,15 +279,13 @@ pub fn run_foreground() -> anyhow::Result<()> {
     let cfg = crate::config::Config::load().unwrap_or_default();
     crate::log::init(&crate::log::effective_spec(&cfg.runtime.log));
     let control = Arc::new(Control::default());
-    let (mut daemon_value, hud_server) = Daemon::new(cfg);
+    let mut daemon_value = Daemon::new(cfg);
     daemon_value.control = control.clone();
     let prompted = daemon_value.maybe_prompt_permissions();
     if prompted {
         crate::log::info("permission prompts issued on startup");
     }
     daemon_value.socket_path = sock_path.display().to_string();
-    let hud_text = daemon_value.hud.text_slot();
-    let hud_overlay = daemon_value.hud.overlay_slot();
     let daemon = Arc::new(Mutex::new(daemon_value));
     let _ = fs::write(paths::pid_path(), format!("{}\n", std::process::id()));
 
@@ -320,7 +318,9 @@ pub fn run_foreground() -> anyhow::Result<()> {
             })?
     };
 
-    crate::daemon::hud::wait_with_hud(hud_server, hud_text, hud_overlay, stop_flag);
+    while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let result = worker
         .join()
         .map_err(|_| anyhow::anyhow!("daemon worker thread panicked"))?;
@@ -424,6 +424,8 @@ async fn handle_connection(
         out.push('\n');
         write_half.write_all(out.as_bytes()).await?;
         write_half.flush().await?;
+        drop(out);
+        drop(reply);
 
         if daemon.lock().unwrap().stop_final {
             drop(write_half);

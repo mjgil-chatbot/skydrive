@@ -3,20 +3,19 @@
 //! macOS menu-bar status item + click-through annotation overlay. Both are AppKit
 //! objects created and pumped on the process main thread; failure is reported, never fatal.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSImage, NSImageView, NSMenu, NSMenuItem, NSPanel,
-    NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent, NSImage,
+    NSImageView, NSMenu, NSMenuItem, NSPanel, NSScreen, NSSquareStatusItemLength, NSStatusBar,
+    NSStatusBarButton, NSStatusItem, NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
-use crate::daemon::hud::{OverlayShape, OverlayState};
+use crate::daemon::hud::{HudCommand, OverlayShape, OverlayState};
 
 struct OverlayScreen {
     frame: NSRect,
@@ -47,6 +46,10 @@ impl MacHud {
             let Some(mtm) = MainThreadMarker::new() else {
                 return Err("HUD requires the main thread".into());
             };
+            // Accessory app (no Dock icon, no menu bar) — needed so AppKit connects to
+            // the window server and the status item/overlay windows become visible.
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
             let screen = NSScreen::mainScreen(mtm)
                 .ok_or_else(|| "no screen available for HUD".to_string())?;
             let frame = screen.frame();
@@ -123,103 +126,48 @@ impl MacHud {
         }
     }
 
-    /// Pump the main-thread run loop, mirroring status text and overlay shapes.
-    pub fn run(
-        self,
-        text: Arc<Mutex<String>>,
-        overlay: Arc<Mutex<OverlayState>>,
-        stop: Arc<AtomicBool>,
-    ) {
-        let mut last_text = String::new();
+    /// Pump the main-thread run loop from HUD commands (used by the helper process).
+    fn run_commands(mut self, rx: Receiver<HudCommand>) {
+        let mut overlay = OverlayState::default();
         let mut last_version: u64 = 0;
-        while !stop.load(Ordering::SeqCst) {
-            if let Ok(slot) = text.lock() {
-                if *slot != last_text {
-                    last_text = slot.clone();
-                    unsafe {
-                        let ns = NSString::from_str(&last_text);
+        let mut running = true;
+        while running {
+            loop {
+                match rx.try_recv() {
+                    Ok(HudCommand::Status { text }) => unsafe {
+                        let ns = NSString::from_str(&text);
                         self.status_line.setTitle(&ns);
                         self.status_item_button.setToolTip(Some(&ns));
+                    },
+                    Ok(HudCommand::Overlay {
+                        shapes,
+                        hover_to_clear,
+                        auto_clear_ms,
+                    }) => {
+                        overlay.shapes = shapes;
+                        overlay.hover_to_clear = hover_to_clear;
+                        overlay.auto_clear_at =
+                            auto_clear_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+                        overlay.version += 1;
+                    }
+                    Ok(HudCommand::Quit) => {
+                        running = false;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        running = false;
+                        break;
                     }
                 }
             }
-
-            // Expire / hover-clear annotations, repaint when the state version changes.
-            let (renders, visible) = {
-                let mut state = overlay.lock().unwrap();
-                let mut dirty = state.version != last_version;
-                let mut clear = false;
-                if !state.shapes.is_empty() {
-                    if let Some(at) = state.auto_clear_at {
-                        if Instant::now() >= at {
-                            clear = true;
-                        }
-                    }
-                    if state.hover_to_clear {
-                        let loc = NSEvent::mouseLocation();
-                        // AppKit mouse location -> global display points (top-left origin).
-                        let gx = loc.x;
-                        let gy = self.main_top - loc.y;
-                        if state.shapes.iter().any(|s| s.contains(gx, gy)) {
-                            clear = true;
-                        }
-                    }
-                }
-                if clear {
-                    state.shapes.clear();
-                    state.auto_clear_at = None;
-                    state.version += 1;
-                    dirty = true;
-                }
-                let visible = !state.shapes.is_empty();
-                let mut renders: Vec<(usize, Vec<u8>, u32, u32)> = Vec::new();
-                if dirty && visible {
-                    for (index, screen) in self.overlay_screens.iter().enumerate() {
-                        if shapes_intersect_screen(&state.shapes, &screen.frame, self.main_top) {
-                            let (rgba, w, h) =
-                                render_overlay(&state.shapes, &screen.frame, self.main_top);
-                            renders.push((index, rgba, w, h));
-                        }
-                    }
-                }
-                (renders, visible)
-            };
-            if let Ok(state) = overlay.lock() {
-                last_version = state.version;
+            if !running {
+                break;
             }
-
-            for screen in &self.overlay_screens {
-                unsafe {
-                    screen.panel.orderOut(None);
-                }
-            }
-            for (index, rgba, w, h) in renders {
-                let Some(screen) = self.overlay_screens.get(index) else {
-                    continue;
-                };
-                if let Ok(png) = crate::png_util::encode_png(&rgba, w, h) {
-                    unsafe {
-                        let data = NSData::initWithBytes_length(
-                            NSData::alloc(),
-                            png.as_ptr() as *const std::ffi::c_void,
-                            png.len(),
-                        );
-                        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
-                            screen.view.setImage(Some(&image));
-                            screen.panel.orderFrontRegardless();
-                        }
-                    }
-                }
-            }
-            let _ = visible;
-
-            // Idle cheaply: wake ~1x/s when nothing is drawn, 20x/s while shapes
-            // are on screen (auto-clear / hover-to-clear need the finer tick).
-            let has_shapes = overlay
-                .lock()
-                .map(|state| !state.shapes.is_empty())
-                .unwrap_or(false);
-            let interval = if has_shapes { 0.05 } else { 1.0 };
+            self.pump(&mut overlay, &mut last_version);
+            // Idle cheaply: wake 2x/s when nothing is drawn, 20x/s while shapes are
+            // on screen (auto-clear / hover-to-clear need the finer tick).
+            let interval = if overlay.shapes.is_empty() { 0.5 } else { 0.05 };
             let run_loop = NSRunLoop::currentRunLoop();
             let until = NSDate::dateWithTimeIntervalSinceNow(interval);
             run_loop.runUntilDate(&until);
@@ -231,6 +179,115 @@ impl MacHud {
             }
         }
     }
+
+    /// One pump tick: expire / hover-clear shapes, repaint changed overlays.
+    fn pump(&self, state: &mut OverlayState, last_version: &mut u64) {
+        let mut dirty = state.version != *last_version;
+        let mut clear = false;
+        if !state.shapes.is_empty() {
+            if let Some(at) = state.auto_clear_at {
+                if Instant::now() >= at {
+                    clear = true;
+                }
+            }
+            if state.hover_to_clear {
+                let loc = NSEvent::mouseLocation();
+                // AppKit mouse location -> global display points (top-left origin).
+                let gx = loc.x;
+                let gy = self.main_top - loc.y;
+                if state.shapes.iter().any(|s| s.contains(gx, gy)) {
+                    clear = true;
+                }
+            }
+        }
+        if clear {
+            state.shapes.clear();
+            state.auto_clear_at = None;
+            state.version += 1;
+            dirty = true;
+        }
+        let visible = !state.shapes.is_empty();
+        let mut renders: Vec<(usize, Vec<u8>, u32, u32)> = Vec::new();
+        if dirty && visible {
+            for (index, screen) in self.overlay_screens.iter().enumerate() {
+                if shapes_intersect_screen(&state.shapes, &screen.frame, self.main_top) {
+                    let (rgba, w, h) = render_overlay(&state.shapes, &screen.frame, self.main_top);
+                    renders.push((index, rgba, w, h));
+                }
+            }
+        }
+        *last_version = state.version;
+        if !dirty {
+            // Nothing changed: leave the currently shown overlay windows alone.
+            return;
+        }
+        for screen in &self.overlay_screens {
+            unsafe {
+                screen.panel.orderOut(None);
+            }
+        }
+        if !visible {
+            return;
+        }
+        for (index, rgba, w, h) in renders {
+            let Some(screen) = self.overlay_screens.get(index) else {
+                continue;
+            };
+            if let Ok(png) = crate::png_util::encode_png(&rgba, w, h) {
+                unsafe {
+                    let data = NSData::initWithBytes_length(
+                        NSData::alloc(),
+                        png.as_ptr() as *const std::ffi::c_void,
+                        png.len(),
+                    );
+                    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+                        screen.view.setImage(Some(&image));
+                        screen.panel.orderFrontRegardless();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Entry point for the `skydrive __hud` helper process: reports `ready` (or `error: …`)
+/// on stdout, then serves `HudCommand` JSON lines from stdin until it closes (daemon
+/// exit / kill) or a `quit` command arrives.
+pub fn run_helper(anchor: &str) -> i32 {
+    let hud = match MacHud::create("skydrive", anchor) {
+        Ok(hud) => hud,
+        Err(reason) => {
+            println!("error: {reason}");
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    println!("ready");
+    {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<HudCommand>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(command) = serde_json::from_str::<HudCommand>(&line) {
+                if tx.send(command).is_err() {
+                    return;
+                }
+            }
+        }
+        // stdin closed: the daemon exited or was killed; quit the helper.
+        let _ = tx.send(HudCommand::Quit);
+    });
+    hud.run_commands(rx);
+    0
 }
 
 /// True when any shape's bounding box overlaps the screen (NSRect in AppKit coords).

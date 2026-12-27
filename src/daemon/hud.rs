@@ -1,18 +1,20 @@
 // 0BSD — see LICENSE.
-//! Tiny status HUD + click-through annotation overlay. On macOS both windows are
-//! created and pumped on the process main thread (AppKit requirement); a cross-thread
-//! slot carries status text and overlay shapes. HUD loss is never fatal.
+//! Tiny status HUD + click-through annotation overlay.
+//!
+//! On macOS the AppKit UI (menu-bar status item + overlay windows) lives in a small
+//! helper process (`skydrive __hud`) so the capture daemon stays lean (~13 MB baseline
+//! instead of ~44 MB with AppKit linked in). The daemon talks to the helper over its
+//! stdin with one JSON `HudCommand` per line; if the helper dies or fails to start the
+//! daemon keeps running with `hud_visible: false` (HUD loss is never fatal).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::UiConfig;
 
 /// A drawn hint, in global display points (top-left origin, y down).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
 pub enum OverlayShape {
     Circle { x: f64, y: f64, r: f64 },
     Box { x: f64, y: f64, w: f64, h: f64 },
@@ -44,12 +46,8 @@ impl OverlayShape {
 pub struct OverlayState {
     pub shapes: Vec<OverlayShape>,
     pub hover_to_clear: bool,
-    pub auto_clear_at: Option<Instant>,
+    pub auto_clear_at: Option<std::time::Instant>,
     pub version: u64,
-    pub origin_x: f64,
-    pub origin_y: f64,
-    pub width_pt: f64,
-    pub height_pt: f64,
 }
 
 impl Default for OverlayState {
@@ -59,10 +57,6 @@ impl Default for OverlayState {
             hover_to_clear: false,
             auto_clear_at: None,
             version: 0,
-            origin_x: 0.0,
-            origin_y: 0.0,
-            width_pt: 0.0,
-            height_pt: 0.0,
         }
     }
 }
@@ -77,42 +71,122 @@ pub struct HudState {
     pub auto_clear_ms: Option<u64>,
 }
 
-/// Main-thread owner of the overlay windows.
-pub struct HudServer {
-    #[cfg(target_os = "macos")]
-    mac: Option<crate::daemon::hud_macos::MacHud>,
+/// One line of the daemon -> HUD helper protocol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum HudCommand {
+    Status {
+        text: String,
+    },
+    Overlay {
+        shapes: Vec<OverlayShape>,
+        hover_to_clear: bool,
+        auto_clear_ms: Option<u64>,
+    },
+    Quit,
 }
 
-impl HudServer {
-    pub fn run(
-        self,
-        text: Arc<Mutex<String>>,
-        overlay: Arc<Mutex<OverlayState>>,
-        stop: Arc<AtomicBool>,
-    ) {
-        #[cfg(target_os = "macos")]
-        if let Some(mac) = self.mac {
-            mac.run(text, overlay, stop);
-            return;
+#[cfg(target_os = "macos")]
+struct HelperHud {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+}
+
+#[cfg(target_os = "macos")]
+impl HelperHud {
+    fn spawn(anchor: &str) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let mut child = std::process::Command::new(exe)
+            .args(["__hud", "--anchor", anchor])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("hud helper spawn failed: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "hud helper has no stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "hud helper has no stdout".to_string())?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            let first = match reader.read_line(&mut line) {
+                Ok(0) => Err("hud helper exited before reporting ready".to_string()),
+                Ok(_) => Ok(line.trim().to_string()),
+                Err(e) => Err(format!("hud helper read failed: {e}")),
+            };
+            let _ = tx.send(first);
+            // Keep draining stdout so the helper can never block on a full pipe.
+            let mut sink = String::new();
+            while reader.read_line(&mut sink).map(|n| n > 0).unwrap_or(false) {
+                sink.clear();
+            }
+        });
+        let first = match rx.recv_timeout(std::time::Duration::from_secs(4)) {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => {
+                let _ = child.kill();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return Err("hud helper did not answer within 4s".to_string());
+            }
+        };
+        if first == "ready" {
+            Ok(Self { child, stdin })
+        } else {
+            let _ = child.kill();
+            let reason = first
+                .strip_prefix("error:")
+                .unwrap_or(&first)
+                .trim()
+                .to_string();
+            Err(if reason.is_empty() {
+                "hud helper failed".to_string()
+            } else {
+                reason
+            })
         }
-        let _ = (text, overlay, stop);
+    }
+
+    fn send(&mut self, command: &HudCommand) {
+        use std::io::Write;
+        if let Ok(mut line) = serde_json::to_string(command) {
+            line.push('\n');
+            let _ = self
+                .stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| self.stdin.flush());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HelperHud {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 pub struct Hud {
     pub state: HudState,
-    text: Arc<Mutex<String>>,
-    overlay: Arc<Mutex<OverlayState>>,
+    #[cfg(target_os = "macos")]
+    helper: Option<HelperHud>,
 }
 
 impl Hud {
-    /// Must be called on the process main thread so the AppKit windows can be built.
-    pub fn new(cfg: &UiConfig) -> (Self, Option<HudServer>) {
+    pub fn new(cfg: &UiConfig) -> Self {
         let enabled = cfg.hud
             && cfg.hud_style != "off"
             && std::env::var("SKYDRIVE_HUD").as_deref() != Ok("0");
-        let text = Arc::new(Mutex::new("skydrive".to_string()));
-        let overlay = Arc::new(Mutex::new(OverlayState::default()));
         let mut state = HudState {
             enabled,
             visible: false,
@@ -125,13 +199,14 @@ impl Hud {
             shapes: Vec::new(),
             auto_clear_ms: None,
         };
-        let mut server = None;
+        #[cfg(target_os = "macos")]
+        let mut helper = None;
         if enabled {
             #[cfg(target_os = "macos")]
-            match crate::daemon::hud_macos::MacHud::create("skydrive", &cfg.hud_anchor) {
-                Ok(mac) => {
+            match HelperHud::spawn(&cfg.hud_anchor) {
+                Ok(child) => {
                     state.visible = true;
-                    server = Some(HudServer { mac: Some(mac) });
+                    helper = Some(child);
                 }
                 Err(reason) => {
                     state.reason = Some(reason);
@@ -142,30 +217,27 @@ impl Hud {
                 state.reason = Some("hud not implemented on this platform".into());
             }
         }
-        (
-            Self {
-                state,
-                text,
-                overlay,
-            },
-            server,
-        )
+        Self {
+            state,
+            #[cfg(target_os = "macos")]
+            helper,
+        }
     }
 
-    pub fn text_slot(&self) -> Arc<Mutex<String>> {
-        self.text.clone()
+    #[cfg(target_os = "macos")]
+    fn send(&mut self, command: &HudCommand) {
+        if let Some(helper) = &mut self.helper {
+            helper.send(command);
+        }
     }
 
-    pub fn overlay_slot(&self) -> Arc<Mutex<OverlayState>> {
-        self.overlay.clone()
-    }
+    #[cfg(not(target_os = "macos"))]
+    fn send(&mut self, _command: &HudCommand) {}
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.state.status = text.clone();
-        if let Ok(mut slot) = self.text.lock() {
-            *slot = text;
-        }
+        self.send(&HudCommand::Status { text });
     }
 
     /// Replace the annotation shapes (global points); empty clears.
@@ -178,13 +250,11 @@ impl Hud {
     ) {
         self.state.shapes = raw;
         self.state.auto_clear_ms = auto_clear_ms;
-        if let Ok(mut slot) = self.overlay.lock() {
-            slot.shapes = shapes;
-            slot.hover_to_clear = hover_to_clear;
-            slot.auto_clear_at =
-                auto_clear_ms.map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
-            slot.version += 1;
-        }
+        self.send(&HudCommand::Overlay {
+            shapes,
+            hover_to_clear,
+            auto_clear_ms,
+        });
     }
 
     pub fn is_visible(&self) -> bool {
@@ -192,19 +262,56 @@ impl Hud {
     }
 }
 
-/// Wait for the worker to finish while pumping the overlay (or sleeping when HUD is off).
-pub fn wait_with_hud(
-    server: Option<HudServer>,
-    text: Arc<Mutex<String>>,
-    overlay: Arc<Mutex<OverlayState>>,
-    stop: Arc<AtomicBool>,
-) {
-    match server {
-        Some(server) => server.run(text, overlay, stop),
-        None => {
-            while !stop.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_commands_roundtrip_as_json_lines() {
+        let commands = vec![
+            HudCommand::Status {
+                text: "skydrive · click".into(),
+            },
+            HudCommand::Overlay {
+                shapes: vec![
+                    OverlayShape::Circle {
+                        x: 1.5,
+                        y: 2.5,
+                        r: 10.0,
+                    },
+                    OverlayShape::Box {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 20.0,
+                        h: 10.0,
+                    },
+                    OverlayShape::Arrow {
+                        from: (1.0, 2.0),
+                        to: (3.0, 4.0),
+                    },
+                ],
+                hover_to_clear: true,
+                auto_clear_ms: Some(1500),
+            },
+            HudCommand::Quit,
+        ];
+        for command in commands {
+            let line = serde_json::to_string(&command).unwrap();
+            let decoded: HudCommand = serde_json::from_str(&line).unwrap();
+            assert_eq!(decoded, command);
         }
+    }
+
+    #[test]
+    fn disabled_hud_never_spawns_a_helper() {
+        let cfg = UiConfig {
+            hud: false,
+            hud_style: "off".into(),
+            hud_anchor: "top-right".into(),
+        };
+        let hud = Hud::new(&cfg);
+        assert!(!hud.state.enabled);
+        assert!(!hud.is_visible());
+        assert!(hud.state.reason.is_some());
     }
 }

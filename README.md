@@ -134,11 +134,20 @@ with `KeepAlive`/`Restart=always`.
   or `"space":"norm"`; `auto_clear_ms` and `hover_to_clear` clear them; `shapes: []` clears.
 * **Logging.** `runtime.log = "off" | "stderr" | "file:<path>"` (`SKYDRIVE_LOG` and
   `daemon start --log <spec>` override); stdout stays JSON-RPC-only for `mcp`.
-* **HUD.** macOS menu-bar status item (template `eye` symbol, tooltip + dropdown show the
-  last action); idle CPU stays low because the main-thread pump wakes ~1×/s when nothing
-  is drawn and 20×/s only while annotation shapes are visible.
+* **HUD (separate helper process).** On macOS the menu-bar status item and the click-through
+  overlay windows live in a small `skydrive __hud` helper process (AppKit + ~43 MB RSS)
+  that the daemon spawns and talks to over stdin with one JSON `HudCommand` per line
+  (`status`, `overlay`, `quit`). The capture daemon therefore links no AppKit and keeps a
+  ~16 MB baseline; if the helper dies or fails to start the daemon reports `hud:<reason>`
+  in `degraded` and keeps running. The helper exits when the daemon stops (stdin EOF), and
+  the daemon kills it on `stop --final`. Overlay panels are only re-rendered when their
+  state changes (fixing a bug where the menu-bar HUD’s overlay was hidden on the next
+  pump tick).
 * **Replay pacing.** `replay --speed N` paces the text table by recorded timestamps
   (never re-executes input).
+* **macOS allocator.** The binary uses jemalloc (`dirty_decay_ms:0`) on macOS because
+  system malloc caches multi-MB PNG/base64 buffers in its large zone and grew RSS by
+  ~5–10 MB per observe even after the buffers were freed.
 * **Recording never blocks.** Bounded queue, background writer; dropped frames are
   counted (`dropped`) instead of stalling an action. Typed text is redacted to
   `{text_len}` unless `record.include_text = true`. Replay never injects input.
@@ -205,8 +214,9 @@ handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`
 `--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, AX
 state fingerprint landing for `press`/`focus`, stream idle-stop rule, no-image observe
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
-streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, warm/cold
-`doctor.measured` timings, and doctor permission hints + measured CPU/RSS.
+streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
+command JSON roundtrip / disabled-HUD helper-free startup, warm/cold `doctor.measured`
+timings, and doctor permission hints + measured CPU/RSS.
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
@@ -232,27 +242,26 @@ the focused element; clicking into an already-focused empty field correctly repo
 | capture — warm with `capture.streaming = false` | 54–62 ms |
 | PNG encode + base64 (full frame, streamed from BGRA) | 18–36 ms |
 | observe round-trip — cold | 160–190 ms (`doctor.measured.observe_ms`) |
-| observe round-trip — warm (full PNG) | **16–27 ms** (`doctor.measured.observe_warm_ms`; spec target ≤30 ms) |
+| observe round-trip — warm (full PNG) | **17–29 ms** (`doctor.measured.observe_warm_ms`; spec target ≤30 ms) |
 | observe round-trip — warm ROI (200×100) | ~40 ms CLI round-trip (only ROI rows converted) |
 | observe `include_image: false` (no capture) | 60–100 ms CLI round-trip, no frame buffers |
 | idle CPU after stream stops | 0.0–0.1 % (0.0 % with `hud = false`) |
 | active stream CPU (measured while capturing) | 0.2–0.3 % |
-| RSS — warm PNG observe (steady, stream active) | **~75 MB** with HUD; **~47.8 MB peak with `hud = false`** (meets the §19 60 MB budget) |
-| RSS — JPEG observe steady | ~97 MB (packs row-padded BGRA into a contiguous buffer) |
-| RSS — `doctor` peak (cold + warm passes) | ~101 MB with HUD |
+| RSS — daemon, HUD enabled (default) | baseline ~16 MB; warm PNG steady **~46 MB**; `doctor` peak **~53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
+| RSS — HUD helper process (separate) | ~43 MB (AppKit); combined daemon+helper ~90–96 MB |
+| RSS — JPEG observe steady | ~97 MB before jemalloc (packs row-padded BGRA; not re-measured under jemalloc) |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-1. **Peak RSS with the HUD on** — streaming PNG/JPEG straight from the lazily retained
-   BGRA `CVPixelBuffer` (fixed Sub filter + fdeflate, matching the bulk encoder's size)
-   removed the full RGBA copy: warm PNG observes now sit at ~75 MB steady with the HUD
-   (~47.8 MB peak with `hud = false`, which meets the §19 60 MB budget), warm observe
-   16–27 ms (meets the ≤30 ms target), idle CPU ~0 %. Remaining gap is the AppKit
-   menu-bar HUD baseline (~31 MB) and ScreenCaptureKit's stream buffer pool; JPEG
-   observes add ~22 MB when the pixel buffer has row padding (packs rows for
-   `jpeg-encoder`). Next: lower the HUD baseline (separate helper process or lighter HUD),
-   or accept `hud = false` as the low-memory profile.
+1. **Combined memory footprint** — the daemon process now peaks at ~53 MB with the HUD
+   enabled (meets the §19 60 MB budget: ~16 MB baseline, ~46 MB steady during PNG
+   observes, ~24 MB idle after the stream stops) because the AppKit HUD moved into the
+   `skydrive __hud` helper (~43 MB) and jemalloc returns freed buffers promptly. Combined
+   daemon+helper RSS is ~90–96 MB; next: shrink the helper (NSStatusItem-only or an
+   overlay-only helper) if the combined figure matters, and re-check JPEG peak under
+   jemalloc (row-padded BGRA packing adds ~22 MB).
+
 2. **Linux AT-SPI runtime validation** — implemented over D-Bus and compile-checked for
    `x86_64-unknown-linux-gnu`; needs a run on a real X11 desktop with `at-spi2-core`.
 3. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is implemented (PNG decode + portal Response handling, compile-checked only); validate on a real Wayland session, and consider a ScreenCast + PipeWire stream if non-interactive captures are needed.
@@ -273,11 +282,10 @@ the focused element; clicking into an already-focused empty field correctly repo
   file URI) rather than a ScreenCast + PipeWire stream; each capture may show the portal
   permission dialog, and `act` returns typed `input_unavailable` without X11. It is
   compile-checked for `x86_64-unknown-linux-gnu` only (no Wayland session on this host).
-* Peak RSS with the menu-bar HUD enabled is ~75 MB steady (~101 MB during `doctor`'s
-  cold+warm passes) at 2940×1912; `hud = false` peaks at ~47.8 MB and meets the §19 60 MB
-  budget. Warm observe latency (16–27 ms) meets the ≤30 ms target; cold observe is
-  160–190 ms. JPEG observes pack row-padded BGRA (~97 MB steady). Text-only observes
-  (`include_image: false`) never capture.
+* Daemon RSS peaks at ~53 MB with the HUD enabled (meets 60 MB); the separate AppKit HUD
+  helper adds ~43 MB. Text-only observes (`include_image: false`) never capture. Warm
+  observe latency (17–29 ms) meets the ≤30 ms target; cold observe is 160–190 ms. JPEG
+  observes pack row-padded BGRA when the pixel buffer stride has padding.
 * Streaming only produces new frames when the display content changes; an unchanged
   screen returns the most recent frame (correct, but timestamps aren't tracked).
 * `focused` prefers an element's own `AXFocused` flag and otherwise appends the system
