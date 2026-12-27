@@ -37,6 +37,7 @@ fn uid() -> u32 {
 
 /// Launchd integration is skipped when an isolated `SKYDRIVE_HOME` (tests) is in use
 /// or `SKYDRIVE_NO_LAUNCHD=1`, so tests never touch the user's real LaunchAgent.
+#[cfg(target_os = "macos")]
 fn launchd_enabled() -> bool {
     paths::override_root().is_none() && std::env::var("SKYDRIVE_NO_LAUNCHD").as_deref() != Ok("1")
 }

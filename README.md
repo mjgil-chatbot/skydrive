@@ -170,7 +170,7 @@ with `KeepAlive`/`Restart=always`.
 | Platform | Capture | Input | Semantics (elements) |
 |---|---|---|---|
 | macOS 14+ | Streaming `SCStream` (`SCStreamOutput` delegate, retained BGRA `CVPixelBuffer` exposed lazily — ROI/downscale/hash convert only the rows they need, PNG streams rows straight from the pixel buffer with Sub+fdeflate, JPEG encodes BGRA directly — on-demand start, stopped after 6 s idle) with cold `SCScreenshotManager` fallback/first capture; HUD/self excluded | CGEvent (mouse, keyboard, unicode typing), AX `press`/`focus` | AXUIElement walk of the focused window |
-| Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree, `press`/`focus`; compile-checked for `x86_64-unknown-linux-gnu`, not runtime-tested) |
+| Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree with names/labels/values, `press`=`Action.DoAction`, `focus`=`Component.GrabFocus`) — runtime-verified in a container (`scripts/linux-runtime-test`: Xvfb + GTK3 fixture: press, XTest type, focused value) |
 | Linux Wayland (no X11) | — | — | `no_display` |
 | Test / CI | `SKYDRIVE_BACKEND=fake` deterministic backend | recorded to `SKYDRIVE_FAKE_LOG` | fixture JSON |
 
@@ -268,23 +268,23 @@ the focused element; clicking into an already-focused empty field correctly repo
    daemon+helper RSS is ~90–96 MB; next: shrink the helper (NSStatusItem-only or
    overlay-only helper) if the combined figure matters, and re-check JPEG peak under
    jemalloc (row-padded BGRA packing adds ~22 MB).
-2. **Linux AT-SPI + X11 runtime validation** — AT-SPI2 semantics, X11 capture and XTest
-   input are implemented and compile-checked for `x86_64-unknown-linux-gnu`; they need a
-   run on a real X11 desktop with `at-spi2-core`. (The Docker CLI is installed on this
-   host but its daemon is not running, so container validation is still pending.)
-3. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is
+2. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is
    implemented (PNG decode + portal Response handling, compile-checked only); validate on
    a real Wayland session with `xdg-desktop-portal`, and consider a ScreenCast + PipeWire
    stream if non-interactive captures are needed.
-4. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
+3. **CI activation** — `.woodpecker.yml` is ready; the repo has no remote yet, publish
    when desired (no public GitHub activity without explicit consent).
 
 ## Known limitations (v0.1.0)
 
 * Linux AT-SPI works over D-Bus (`org.a11y.Bus` → AT-SPI2 registry → focused window
-  tree, `press`=`Action.DoAction`, `focus`=`Component.GrabFocus`) but has only been
-  compile-checked for `x86_64-unknown-linux-gnu`; run it on a real X11 desktop with
-  `at-spi2-core` to confirm behavior (it needs the `zbus` dependency, Linux-only).
+  tree with `Name` property names, labels/values, `press`=`Action.DoAction`,
+  `focus`=`Component.GrabFocus`). It is runtime-verified in the container harness
+  `scripts/linux-runtime-test/` (Xvfb + XTest + AT-SPI2 + GTK3 fixture, run via
+  `docker run --rm -v "$PWD":/src -v /tmp/skydrive-linux-target:/build -w /src
+  skydrive-linux-test:local dbus-run-session -- bash /src/scripts/linux-runtime-test/run.sh`),
+  including AT-SPI press updating a label and XTest typing into a focused entry; it has
+  not been tried on a physical Linux desktop yet.
 * Wayland capture uses the single-shot `org.freedesktop.portal.Screenshot` portal (PNG
   file URI) rather than a ScreenCast + PipeWire stream; each capture may show the portal
   permission dialog, and `act` returns typed `input_unavailable` without X11. It is

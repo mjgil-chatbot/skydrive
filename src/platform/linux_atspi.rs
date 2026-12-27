@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 
 use serde::Serialize;
-use zbus::zvariant::{DynamicType, OwnedObjectPath, Type};
+use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
 
 use super::RawElement;
 use crate::api::{ApiError, ErrorCode};
@@ -117,6 +117,24 @@ impl Atspi {
             .collect()
     }
 
+    /// Accessible `Name` property (AT-SPI2 exposes Name/Description as D-Bus properties;
+    /// older servers also had GetName). Returns an empty string when unavailable.
+    fn accessible_name(&self, node: &NodeRef) -> String {
+        if let Ok(value) = self.call_with::<(&str, &str), OwnedValue>(
+            &node.bus,
+            &node.path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            ("org.a11y.atspi.Accessible", "Name"),
+        ) {
+            if let Ok(name) = String::try_from(value) {
+                return name;
+            }
+        }
+        self.call::<String>(&node.bus, &node.path, ACCESSIBLE, "GetName")
+            .unwrap_or_default()
+    }
+
     fn states(&self, node: &NodeRef) -> Vec<u32> {
         self.call::<Vec<u32>>(&node.bus, &node.path, ACCESSIBLE, "GetState")
             .unwrap_or_default()
@@ -133,9 +151,7 @@ impl Atspi {
         let role: String = self
             .call(&node.bus, &node.path, ACCESSIBLE, "GetRoleName")
             .ok()?;
-        let name: String = self
-            .call(&node.bus, &node.path, ACCESSIBLE, "GetName")
-            .unwrap_or_default();
+        let name = self.accessible_name(node);
         let states = self.states(node);
         let enabled =
             Self::has_state(&states, STATE_ENABLED) || Self::has_state(&states, STATE_SENSITIVE);
@@ -155,7 +171,11 @@ impl Atspi {
         let secure = role_lower.contains("password");
         let value = if secure {
             None
-        } else if role_lower.contains("text") || role_lower.contains("entry") {
+        } else if role_lower.contains("text")
+            || role_lower.contains("entry")
+            || role_lower.contains("label")
+            || role_lower.contains("password")
+        {
             self.call_with::<(i32, i32), String>(
                 &node.bus,
                 &node.path,
