@@ -87,9 +87,10 @@ impl MacHud {
             status_menu.addItem(&status_line);
             status_item.setMenu(Some(&status_menu));
 
-            // One full-screen transparent click-through overlay per display so shapes
-            // render on every monitor, not just the primary one.
-            let overlay_screens = build_overlay_screens(mtm, &frames);
+            // Overlay panels are created lazily on the first overlay command (and
+            // dropped once cleared) so the idle HUD helper stays small.
+            let overlay_screens = Vec::new();
+            let _ = &frames;
 
             Ok(Self {
                 status_bar,
@@ -103,23 +104,27 @@ impl MacHud {
         }
     }
 
-    /// Rebuild the per-display overlay panels when the screen configuration changes
-    /// (display hot-plug). Returns true when the screens changed.
-    fn refresh_screens(&mut self) -> bool {
-        let (main_top, frames) = screen_layout(self.mtm);
-        let same = frames.len() == self.overlay_screens.len()
-            && frames
-                .iter()
-                .zip(self.overlay_screens.iter())
-                .all(|(f, s)| {
-                    f.origin.x == s.frame.origin.x
-                        && f.origin.y == s.frame.origin.y
-                        && f.size.width == s.frame.size.width
-                        && f.size.height == s.frame.size.height
-                });
-        if same {
-            return false;
+    /// Create (or rebuild on display hot-plug) the per-display overlay panels. Returns
+    /// true when the panels were rebuilt.
+    fn ensure_overlay_screens(&mut self) -> bool {
+        if !self.overlay_screens.is_empty() {
+            let (main_top, frames) = screen_layout(self.mtm);
+            let same = frames.len() == self.overlay_screens.len()
+                && frames
+                    .iter()
+                    .zip(self.overlay_screens.iter())
+                    .all(|(f, s)| {
+                        f.origin.x == s.frame.origin.x
+                            && f.origin.y == s.frame.origin.y
+                            && f.size.width == s.frame.size.width
+                            && f.size.height == s.frame.size.height
+                    });
+            if same && main_top == self.main_top {
+                return false;
+            }
+            self.drop_overlay_screens();
         }
+        let (main_top, frames) = screen_layout(self.mtm);
         for screen in &self.overlay_screens {
             unsafe {
                 screen.panel.orderOut(None);
@@ -128,6 +133,16 @@ impl MacHud {
         self.overlay_screens = build_overlay_screens(self.mtm, &frames);
         self.main_top = main_top;
         true
+    }
+
+    /// Hide and drop every overlay panel (frees NSWindow/NSImageView memory while idle).
+    fn drop_overlay_screens(&mut self) {
+        for screen in &self.overlay_screens {
+            unsafe {
+                screen.panel.orderOut(None);
+            }
+        }
+        self.overlay_screens.clear();
     }
 
     /// Pump the main-thread run loop from HUD commands (used by the helper process).
@@ -168,8 +183,9 @@ impl MacHud {
             if !running {
                 break;
             }
-            if self.refresh_screens() {
-                // Screen layout changed (hot-plug): force a repaint on the new layout.
+            if !overlay.shapes.is_empty() && self.ensure_overlay_screens() {
+                // Panels were just created or the screen layout changed (hot-plug):
+                // force a repaint on the new layout.
                 overlay.version += 1;
             }
             self.pump(&mut overlay, &mut last_version);
@@ -180,16 +196,14 @@ impl MacHud {
             let until = NSDate::dateWithTimeIntervalSinceNow(interval);
             run_loop.runUntilDate(&until);
         }
+        self.drop_overlay_screens();
         unsafe {
             self.status_bar.removeStatusItem(&self.status_item);
-            for screen in &self.overlay_screens {
-                screen.panel.orderOut(None);
-            }
         }
     }
 
     /// One pump tick: expire / hover-clear shapes, repaint changed overlays.
-    fn pump(&self, state: &mut OverlayState, last_version: &mut u64) {
+    fn pump(&mut self, state: &mut OverlayState, last_version: &mut u64) {
         let mut dirty = state.version != *last_version;
         let mut clear = false;
         if !state.shapes.is_empty() {
@@ -229,12 +243,8 @@ impl MacHud {
             // Nothing changed: leave the currently shown overlay windows alone.
             return;
         }
-        for screen in &self.overlay_screens {
-            unsafe {
-                screen.panel.orderOut(None);
-            }
-        }
         if !visible {
+            self.drop_overlay_screens();
             return;
         }
         for (index, rgba, w, h) in renders {

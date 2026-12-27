@@ -141,14 +141,16 @@ with `KeepAlive`/`Restart=always`.
   on the second monitor, and overlay shapes rendered only on the monitor they target).
   `scripts/macos-virtual-display.m` recreates that virtual monitor for testing.
 * **HUD (separate helper process).** On macOS the menu-bar status item and the click-through
-  overlay windows live in a small `skydrive __hud` helper process (AppKit + ~43 MB RSS)
-  that the daemon spawns and talks to over stdin with one JSON `HudCommand` per line
-  (`status`, `overlay`, `quit`). The capture daemon therefore links no AppKit and keeps a
-  ~16 MB baseline; if the helper dies or fails to start the daemon reports `hud:<reason>`
-  in `degraded` and keeps running. The helper exits when the daemon stops (stdin EOF), and
-  the daemon kills it on `stop --final`. Overlay panels are only re-rendered when their
-  state changes (fixing a bug where the menu-bar HUD’s overlay was hidden on the next
-  pump tick).
+  overlay windows live in a small `skydrive __hud` helper process that the daemon spawns
+  and talks to over stdin with one JSON `HudCommand` per line (`status`, `overlay`,
+  `quit`). The capture daemon therefore links no AppKit and keeps a ~12–16 MB baseline;
+  if the helper dies or fails to start the daemon reports `hud:<reason>` in `degraded`
+  and keeps running. The helper exits when the daemon stops (stdin EOF), and the daemon
+  kills it on `stop --final`. Overlay panels are created lazily on the first overlay
+  command and dropped (hidden + freed) once the shapes clear, so the helper idles at
+  ~24–39 MB (AppKit status item only) and rises to ~45 MB only while an overlay is
+  visible. Panels are rebuilt when the CoreGraphics display list changes (hot-plug) and
+  only re-rendered when their state changes.
 * **Replay pacing.** `replay --speed N` paces the text table by recorded timestamps
   (never re-executes input).
 * **macOS allocator.** The binary uses jemalloc (`dirty_decay_ms:0`) on macOS because
@@ -222,8 +224,9 @@ state fingerprint landing for `press`/`focus`, stream idle-stop rule, no-image o
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
 streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
 command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
-for observe/ROI/overlay, warm/cold `doctor.measured` timings, and doctor permission hints
-+ measured CPU/RSS.
+for observe/ROI/overlay, warm/cold `doctor.measured` timings, doctor permission hints +
+measured CPU/RSS, and container runtime harnesses for Linux X11/AT-SPI (`run.sh`) and the
+Wayland portal client (`run_wayland.sh`).
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
@@ -254,20 +257,21 @@ the focused element; clicking into an already-focused empty field correctly repo
 | observe `include_image: false` (no capture) | 60–100 ms CLI round-trip, no frame buffers |
 | idle CPU after stream stops | 0.0–0.1 % (0.0 % with `hud = false`) |
 | active stream CPU (measured while capturing) | 0.2–0.3 % |
-| RSS — daemon, HUD enabled (default) | baseline ~16 MB; warm PNG steady **~46 MB**; `doctor` peak **~53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
-| RSS — HUD helper process (separate) | ~43 MB (AppKit); combined daemon+helper ~90–96 MB |
-| RSS — JPEG observe steady | ~97 MB before jemalloc (packs row-padded BGRA; not re-measured under jemalloc) |
+| RSS — daemon, HUD enabled (default) | baseline ~12–16 MB; warm PNG steady **~42–46 MB**; `doctor` peak **~52–53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
+| RSS — daemon, JPEG observe | steady ~41 MB; peak ~63 MB (packs row-padded BGRA for `jpeg-encoder`) |
+| RSS — HUD helper process (separate) | ~24–39 MB idle (lazy overlay panels dropped when cleared), ~45 MB while overlay shapes are visible; combined daemon+helper ~37–53 MB idle, ~66 MB during a warm PNG observe, ~97 MB worst case with an overlay visible |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-1. **Combined memory footprint** — the daemon process peaks at ~53 MB with the HUD
-   enabled (meets the §19 60 MB budget: ~12–16 MB baseline, ~42–46 MB steady during PNG
-   observes, ~24 MB idle after the stream stops) because the AppKit HUD lives in the
-   `skydrive __hud` helper (~43 MB) and jemalloc returns freed buffers promptly. Combined
-   daemon+helper RSS is ~90–96 MB; next: shrink the helper (NSStatusItem-only or
-   overlay-only helper) if the combined figure matters, and re-check JPEG peak under
-   jemalloc (row-padded BGRA packing adds ~22 MB).
+1. **Memory polish** — the daemon peaks at ~52 MB with the HUD enabled (meets the §19
+   60 MB budget) and the lazy-panel HUD helper idles at ~24–39 MB (~45 MB only while
+   overlay shapes are visible; it drops to ~24 MB after the first overlay is cleared).
+   Remaining: JPEG observes peak at ~63 MB transiently (row-padded BGRA packing for
+   `jpeg-encoder`), and the helper's AppKit status-item baseline (~24–39 MB) is the
+   largest remaining non-daemon cost — shrink further only if the combined figure
+   matters.
+
 2. **Wayland end-to-end validation** — the portal client (request/Response handle, PNG
    decode, cancel → `capture_denied`, `input_unavailable`) is runtime-verified in
    `scripts/linux-runtime-test/run_wayland.sh` against a mock `org.freedesktop.portal.Screenshot`
