@@ -295,9 +295,11 @@ pub fn run_foreground() -> anyhow::Result<()> {
 
     let shutdown = Arc::new(Notify::new());
 
-    // The overlay (if any) lives on the main thread; pump it here while the worker
-    // runs the socket loop.
+    // The worker thread owns the socket loop (and, on macOS, the HUD helper child); the
+    // main thread blocks on a condvar with no idle polling (SPEC §19) and only wakes
+    // when the worker finishes (stop --final, or a panic).
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_signal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     crate::log::info(format!(
         "daemon serving socket {} pid={}",
         sock_path.display(),
@@ -308,19 +310,37 @@ pub fn run_foreground() -> anyhow::Result<()> {
         let daemon = daemon.clone();
         let shutdown = shutdown.clone();
         let stop_flag = stop_flag.clone();
+        let stop_signal = stop_signal.clone();
         let worker_sock = sock_path.clone();
         let control = control.clone();
         std::thread::Builder::new()
             .name("skydrive-daemon".into())
             .spawn(move || -> anyhow::Result<()> {
-                let result = run_socket_loop(daemon, worker_sock, shutdown, control);
-                stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                result
+                struct StopGuard {
+                    flag: Arc<std::sync::atomic::AtomicBool>,
+                    signal: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                }
+                impl Drop for StopGuard {
+                    fn drop(&mut self) {
+                        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        *self.signal.0.lock().unwrap() = true;
+                        self.signal.1.notify_all();
+                    }
+                }
+                let _guard = StopGuard {
+                    flag: stop_flag,
+                    signal: stop_signal,
+                };
+                run_socket_loop(daemon, worker_sock, shutdown, control)
             })?
     };
 
-    while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(50));
+    {
+        let (lock, condvar) = &*stop_signal;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = condvar.wait(done).unwrap();
+        }
     }
     let result = worker
         .join()

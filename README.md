@@ -114,6 +114,10 @@ with `KeepAlive`/`Restart=always`.
   the pixels change *or* the accessibility state fingerprint changes within 300 ms
   (AXPress of a button that updates another control changes no pixels in the button's
   own bbox), falling back to the pixel check otherwise.
+* **No idle polling loop.** The daemon's main thread blocks on a condvar until the socket
+  worker finishes (`stop --final` or a panic), so an idle daemon has no timer wakeups;
+  the only periodic thread is the `SCStream` idle watchdog, which runs for at most 6 s
+  after the last capture (§19).
 * **Fast capture loop.** On macOS the first (cold) observe starts a `SCStream` and takes a
   `SCScreenshotManager` screenshot; subsequent captures within the 6 s idle window convert
   the newest retained streaming `CVPixelBuffer` directly (no shareable-content query, no
@@ -156,6 +160,10 @@ with `KeepAlive`/`Restart=always`.
 * **macOS allocator.** The binary uses jemalloc (`dirty_decay_ms:0`) on macOS because
   system malloc caches multi-MB PNG/base64 buffers in its large zone and grew RSS by
   ~5–10 MB per observe even after the buffers were freed.
+* **Spec audit (polish).** Checked §6 tool schemas/fields (`text_limit`, `hold`/`release`,
+  `session_resume.can_accept_actions`, `session_revision`, `held_inputs`), §10 config keys
+  and defaults, §12 CLI flags/`--json`, §15 error codes, and §19 budgets; the only gap
+  found was the daemon main-thread polling loop, now replaced by the condvar wait above.
 * **Recording never blocks.** Bounded queue, background writer; dropped frames are
   counted (`dropped`) instead of stalling an action. Typed text is redacted to
   `{text_len}` unless `record.include_text = true`. Replay never injects input.
