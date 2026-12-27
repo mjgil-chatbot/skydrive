@@ -169,6 +169,8 @@ with `KeepAlive`/`Restart=always`.
   `session_resume.can_accept_actions`, `session_revision`, `held_inputs`), §10 config keys
   and defaults, §12 CLI flags/`--json`, §15 error codes, and §19 budgets; the only gap
   found was the daemon main-thread polling loop, now replaced by the condvar wait above.
+  `doctor.measured` now also publishes `verify_ms` (no-input verifier poll cost: warm
+  capture + 320×200 ROI hash) alongside capture/encode/observe/CPU/RSS.
 * **Recording never blocks.** Bounded queue, background writer; dropped frames are
   counted (`dropped`) instead of stalling an action. Typed text is redacted to
   `{text_len}` unless `record.include_text = true`. Replay never injects input.
@@ -270,6 +272,7 @@ the focused element; clicking into an already-focused empty field correctly repo
 | observe round-trip — warm (full PNG) | **17–29 ms** (`doctor.measured.observe_warm_ms`; spec target ≤30 ms) |
 | observe round-trip — warm ROI (200×100) | ~40 ms CLI round-trip (only ROI rows converted) |
 | observe `include_image: false` (no capture) | 60–100 ms CLI round-trip, no frame buffers |
+| verifier poll (`doctor.measured.verify_ms`: warm capture + 320×200 ROI hash) | ~0.1 ms (click → landed ≈ input dispatch + first changed frame/hash, bounded by the 300 ms verify window) |
 | idle CPU after stream stops | 0.0–0.1 % (0.0 % with `hud = false`) |
 | active stream CPU (measured while capturing) | 0.2–0.3 % |
 | RSS — daemon, HUD enabled (default) | baseline ~12–16 MB; warm PNG steady **~42–46 MB**; `doctor` peak **~52–53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |

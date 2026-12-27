@@ -411,6 +411,25 @@ impl Daemon {
                         );
                     }
                 }
+                // Verifier pass (no input): what each post-action poll costs — capture a
+                // warm frame and hash a 320x200 centre ROI, like `capture_hash` does.
+                let width = displays[0].width;
+                let height = displays[0].height;
+                let roi = Roi {
+                    x: (width.saturating_sub(320) / 2) as i64,
+                    y: (height.saturating_sub(200) / 2) as i64,
+                    width: 320.min(width),
+                    height: 200.min(height),
+                };
+                let verify_start = Instant::now();
+                if let Ok(frame) = self.backend.capture(&displays[0], &excludes) {
+                    if frame.hash_roi(&roi).is_some() {
+                        measured.insert(
+                            "verify_ms".into(),
+                            json!((verify_start.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+                        );
+                    }
+                }
             }
         }
         let sample_ms = 500u64;
