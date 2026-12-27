@@ -15,6 +15,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub input: InputConfig,
     pub runtime: RuntimeConfig,
+    pub observe: ObserveConfig,
     pub record: RecordConfig,
 }
 
@@ -25,6 +26,7 @@ impl Default for Config {
             capture: CaptureConfig::default(),
             input: InputConfig::default(),
             runtime: RuntimeConfig::default(),
+            observe: ObserveConfig::default(),
             record: RecordConfig::default(),
         }
     }
@@ -92,6 +94,9 @@ impl InputConfig {
 pub struct RuntimeConfig {
     pub auto_start: bool,
     pub log: String,
+    /// Persist the event ring to `<data>/events.jsonl` (no images, no typed text)
+    /// so a stopped or failed run can still be inspected afterwards.
+    pub events_log: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -99,6 +104,26 @@ impl Default for RuntimeConfig {
         Self {
             auto_start: true,
             log: "off".into(),
+            events_log: true,
+        }
+    }
+}
+
+/// Defaults applied when `desktop_observe` / `skydrive observe` omit size/format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObserveConfig {
+    /// Downscale cap `[width, height]`; `None` keeps the full monitor resolution.
+    pub max_size: Option<[u32; 2]>,
+    /// `png` (default) or `jpeg`.
+    pub format: String,
+}
+
+impl Default for ObserveConfig {
+    fn default() -> Self {
+        Self {
+            max_size: None,
+            format: "png".into(),
         }
     }
 }
@@ -173,6 +198,9 @@ mod tests {
         assert_eq!(c.input.type_delay_ms, 0);
         assert!(c.runtime.auto_start);
         assert_eq!(c.runtime.log, "off");
+        assert!(c.runtime.events_log);
+        assert_eq!(c.observe.max_size, None);
+        assert_eq!(c.observe.format, "png");
         assert!(!c.record.enabled);
         assert!(c.record.frames);
         assert!(!c.record.include_text);
@@ -215,6 +243,11 @@ type_delay_ms = 12
 [runtime]
 auto_start = false
 log = "stderr"
+events_log = false
+
+[observe]
+max_size = [1280, 800]
+format = "jpeg"
 
 [record]
 dir = "/tmp/rec"
@@ -229,6 +262,9 @@ max_bytes = 1000
         assert!(!c.capture.streaming);
         assert_eq!(c.input.type_delay_ms, 12);
         assert!(!c.runtime.auto_start);
+        assert!(!c.runtime.events_log);
+        assert_eq!(c.observe.max_size, Some([1280, 800]));
+        assert_eq!(c.observe.format, "jpeg");
         assert_eq!(c.record.dir.as_deref(), Some("/tmp/rec"));
         assert!(c.record.include_text);
     }

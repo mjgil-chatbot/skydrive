@@ -114,6 +114,26 @@ with `KeepAlive`/`Restart=always`.
   the pixels change *or* the accessibility state fingerprint changes within 300 ms
   (AXPress of a button that updates another control changes no pixels in the button's
   own bbox), falling back to the pixel check otherwise.
+* **Know which app is in front.** Every `desktop_observe` (and `desktop_act` reply / returned
+  observation) carries `active_window` (`app`, `name`, `pid`, `title`, `bounds`, `layer`, `source`)
+  and `focused_window` (the window the AX walk used). On macOS the resolver prefers the physical
+  `CGWindowListCopyWindowInfo` stacking order and cross-checks `AXFocusedApplication` and
+  `NSWorkspace.frontmostApplication`; disagreement is reported in `active_window.mismatch` plus
+  `degraded: ["semantics:frontmost-mismatch"]` (and `semantics:focus-mismatch` when the walked window
+  differs, `semantics:no-focused-element` when `focused` is null).
+* **Focus and target apps directly.** `desktop_act` supports `activate_app` / `open_app` (bundle id,
+  name, app or pid) which bring an app to the front, wait for its window, and return the resulting
+  `active_window`; `desktop_act`'s `app` field activates before the steps; `desktop_observe`'s `app`
+  field (CLI `--app`) walks that app's focused/main window and errors loudly if no window matches.
+  A `wait` action (`{"ms":n}`, ≤ 2 s) sleeps inside a batch, and `return_observation` waits
+  `settle_ms` (default 120 ms, max 2 s) before capturing so the frame reflects the repainted UI.
+  Replies publish per-step and total `elapsed_ms`.
+* **Diagnosable after the fact.** Every event-ring fact is appended to `<data>/events.jsonl`
+  (default on, `[runtime] events_log`; ~2 MB rotation, no images or typed text) with
+  `active_window`/`focused_window` on observations and `action`/`elapsed_ms` on actions;
+  `skydrive events --from-log [--tail N]` prints it.
+* **Payload defaults.** `[observe] max_size = [1280, 800]` and `[observe] format = "jpeg"` can set
+  small-image defaults for `desktop_observe` / `skydrive observe` (defaults remain full-size PNG).
 * **No idle polling loop.** The daemon's main thread blocks on a condvar until the socket
   worker finishes (`stop --final` or a panic), so an idle daemon has no timer wakeups;
   the only periodic thread is the `SCStream` idle watchdog, which runs for at most 6 s
@@ -220,6 +240,10 @@ type_delay_ms = 0
 [runtime]
 auto_start = true
 log = "off"                # off | stderr | file:<path>
+events_log = true          # persist SessionFacts to <data>/events.jsonl
+[observe]
+max_size = [1280, 800]     # optional window/skydrive observe downscale default
+format = "jpeg"            # png (default) | jpeg
 [record]
 enabled = false
 frames = true
@@ -230,7 +254,7 @@ max_bytes = 512_000_000
 ## Tests
 
 ```sh
-cargo test --release     # 40 unit + 54 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
+cargo test --release     # 47 unit + 67 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
 ```
 
 The integration suite spawns the real binary with an isolated `SKYDRIVE_HOME` and the
@@ -242,7 +266,11 @@ handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`
 `permissions request/status`, LaunchAgent unit install, `return_observation`, replay
 `--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, AX
 state fingerprint landing for `press`/`focus`, stream idle-stop rule, macOS HUD helper
-footprint returning to idle over repeated overlay cycles, no-image observe
+footprint returning to idle over repeated overlay cycles, `active_window`/`focused_window`
+reporting and mismatch/no-focused degraded markers, app-targeted observe and
+activate_app/open_app/wait actions, per-step and total `elapsed_ms`, settle-delayed
+`return_observation`, `[observe]` config defaults, persisted `events.jsonl`
+(+ `events --from-log`), no-image observe
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
 streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HUD
 command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
@@ -314,6 +342,14 @@ items require a non-macOS host or an external decision:
   skydrive-linux-test:local dbus-run-session -- bash /src/scripts/linux-runtime-test/run.sh`),
   including AT-SPI press updating a label and XTest typing into a focused entry; it has
   not been tried on a physical Linux desktop yet.
+* Linux `activate_app` / `open_app` send EWMH `_NET_ACTIVE_WINDOW` and match windows by
+  `WM_CLASS` / `_NET_WM_PID`; they compile-check for Linux and are covered by the fake
+  backend's tests, but have not been exercised on a physical X11 desktop yet. Wayland
+  input remains `input_unavailable`.
+* macOS frontmost resolution prefers `CGWindowListCopyWindowInfo` stacking order and
+  cross-checks `AXFocusedApplication` / `NSWorkspace`; when they disagree the reply carries
+  `active_window.mismatch` and `degraded: ["semantics:frontmost-mismatch"]` (use
+  `activate_app`/`open_app` or `observe(app:...)` to target the intended app).
 * Wayland capture uses the single-shot `org.freedesktop.portal.Screenshot` portal (PNG
   file URI) rather than a ScreenCast + PipeWire stream; each capture may show the portal
   permission dialog, and `act` returns typed `input_unavailable` without X11. The portal

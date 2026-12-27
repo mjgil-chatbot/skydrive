@@ -13,8 +13,8 @@ no LLM, no speech, no network. Full contract: [`SPEC.md`](../../SPEC.md).
 
 | Tool | Purpose |
 |---|---|
-| `desktop_observe` | Fresh screenshot (image block) + accessibility element table + focused element. Never acts. |
-| `desktop_act` | One action or an ordered batch (`update`, ≤ 12 steps) — mouse, keyboard, `focus`/`press` on refs. Reports `landed`. |
+| `desktop_observe` | Fresh screenshot (image block) + accessibility element table + `focused` element + **`active_window`** (app/name/pid/title/bounds/source) + `focused_window`. `app` targets a specific application. Never acts. |
+| `desktop_act` | One action or an ordered batch (`update`, ≤ 12 steps) — mouse, keyboard, `focus`/`press` on refs, **`activate_app` / `open_app` / `wait`**. Reports `landed`, `observed_change`, per-step `elapsed_ms`, total `elapsed_ms`, `active_window`. `app` activates that app first. |
 | `session_status` | Phase, capabilities, `degraded` reasons, displays, `held_inputs`, recording state. |
 | `session_stop` | Releases held keys/buttons and cancels the in-flight batch. **Never stops the daemon.** |
 | `session_resume` | Liveness probe → `{can_accept_actions}`. |
@@ -38,23 +38,68 @@ call `session_status` first; if the socket is stale the next tool call auto-star
 
 ## Standard loop
 
-1. `desktop_observe` (start with `include_image: true`, `include_semantics: true`; use
-   `roi` or `max_size` to keep images small, `include_image: false` for text-only models).
-2. Pick an element `ref` (preferred — `press` when the role supports it) or a normalized point.
-3. `desktop_act` with one `action`, or `update: [...]` for a short sequence.
-4. Check `results[i].landed` / `observed_change`; if `false`, observe again and re-target
-   instead of repeating blindly.
-5. `session_status` if anything looks off — read `degraded` (e.g.
+1. `desktop_observe` (start with `include_image: true`, `include_semantics: true`;
+   use `max_size: [1280, 800]` and `format: "jpeg"` to keep frames ~100 KB instead of a
+   multi-MB PNG; `roi` for a small region; `include_image: false` for text-only models).
+2. **Check `active_window.app` / `active_window.pid`** against the app you intend to
+   drive. `focused_window` is the window the AX walk actually used; if it differs or
+   `active_window.mismatch` is set, the reply's `degraded` carries
+   `semantics:frontmost-mismatch` / `semantics:focus-mismatch` / `semantics:no-focused-element`.
+3. Pick an element `ref` (preferred — `press` when the role supports it) or a normalized point.
+4. `desktop_act` with one `action`, or `update: [...]` for a short sequence.
+5. Check `results[i].landed` / `observed_change`; if `false`, observe again and re-target
+   instead of repeating blindly. For a post-action frame use `return_observation: true`
+   (it waits `settle_ms`, default 120 ms, before capturing, so you get the repainted UI).
+6. `session_status` if anything looks off — read `degraded` (e.g.
    `capture:screen-recording-not-granted`, `semantics:accessibility-not-granted`) rather
    than assuming death.
 
+## Driving the right application
+
+* **Never assume the ambient frontmost app is the one you want.** If
+  `active_window.app` is not the target:
+  * `desktop_act {"activate_app": {"bundle_id": "com.brave.Browser"}}` (or `"name":
+    "Brave Browser"`, `"app"`, `"pid"`) — brings a running app forward and returns the new
+    `active_window` (or a typed `timeout` if it did not become frontmost).
+  * `desktop_act {"open_app": {"name": "Brave Browser"}}` — launches it if needed, waits up
+    to 5 s for its window, activates it, returns `active_window`.
+  * `desktop_observe {"app": "com.brave.Browser"}` (CLI: `skydrive observe --json --app
+    com.brave.Browser`) — walks that app's focused/main window even without ambient focus;
+    if no window matches it returns `bad_request` (it never silently shows another app).
+  * `desktop_act {"app": "Brave Browser", "update": [...]}` — activates the app before step 0.
+* **Do not grep skydrive source to debug focus.** Read `active_window`,
+  `focused_window`, and `degraded` in the reply; use `activate_app`/`open_app`/`app`.
+* `activate_app`/`open_app` land when the resulting `active_window` matches the selector;
+  `desktop_act` also publishes `results[i].elapsed_ms` and total `elapsed_ms`.
+
+### Capturing tabs / switching windows (worked pattern)
+
+```
+desktop_observe {}                                   # confirm active_window.app
+desktop_act {"open_app": {"bundle_id": "com.brave.Browser"}}   # if not already frontmost
+desktop_act {"update": [
+  {"key": {"chord": ["cmd", "1"]}},
+  {"wait": {"ms": 150}}
+], "return_observation": true, "settle_ms": 200}     # observation is the post-switch frame
+# repeat for cmd+2 / cmd+3; save/crop the observation image if you need files
+```
+`return_observation` used to return the pre-repaint frame on tab switches; the settle wait
+(default 120 ms of the normal path, 200 ms here) fixes that — if a frame still looks stale,
+`desktop_observe` again.
+
 ## Notes
 
+* Recommended observe payload: `max_size: [1280, 800]`, `format: "jpeg"` (~90–150 KB vs a
+  ~1.6 MB full-retina PNG). `[observe] max_size`/`format` in config can set defaults.
 * Wayland without X11: capture may work, input returns `input_unavailable`.
 * Permissions: grant **Screen Recording** and **Accessibility** to the `skydrive` binary
   itself (the daemon). If missing, the daemon stays up and reports `degraded`.
 * `desktop_act` bounds: a batch is capped at 25 s by the daemon; a failed step does not
-  stop the batch unless `stop_on_error: true`.
+  stop the batch unless `stop_on_error: true`. `wait` is clamped to 2 s.
 * Recording is opt-in and local-only (`~/.local/share/skydrive/recordings/`). Typed text is
   stored as `{text_len}` unless `record.include_text = true`. Inspect with
   `skydrive replay <id> --json` (never re-executes input).
+* **Post-mortem:** every observe/act fact is appended to
+  `~/.local/share/skydrive/events.jsonl` by default (`[runtime] events_log = true`) with
+  `active_window`/`focused_window`, `action`, `elapsed_ms`, `landed`. Read it with
+  `skydrive events --from-log --tail 100` — do not re-run a stopped task just to inspect it.

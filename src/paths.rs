@@ -76,6 +76,12 @@ pub fn default_recordings_dir() -> PathBuf {
     data_dir().join("recordings")
 }
 
+/// Persisted event log: one `SessionFact` JSON line per observe/act/degraded fact
+/// (never images or typed text). Rotated to `events.jsonl.1` past ~2 MB.
+pub fn events_log_path() -> PathBuf {
+    data_dir().join("events.jsonl")
+}
+
 pub fn expand_tilde(input: &str) -> PathBuf {
     if let Some(rest) = input.strip_prefix("~/") {
         home().join(rest)

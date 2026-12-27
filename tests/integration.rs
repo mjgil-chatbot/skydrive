@@ -1401,3 +1401,298 @@ fn hud_helper_footprint_returns_to_idle_after_overlay_cycles() {
         "HUD helper footprint grew across overlay cycles: idle {idle:.1} MB -> {after:.1} MB after 4 cycles"
     );
 }
+
+#[test]
+fn observe_reports_active_window_and_focused_window() {
+    let h = Harness::new();
+    h.start_daemon();
+    let v = h.run_json(&["observe", "--json"]);
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["active_window"]["app"], json!("fake.app"));
+    assert_eq!(v["active_window"]["name"], json!("Fake App"));
+    assert_eq!(v["active_window"]["pid"], json!(4242));
+    assert_eq!(v["active_window"]["title"], json!("Fake Window"));
+    assert_eq!(v["active_window"]["source"], json!("fake"));
+    assert_eq!(v["focused_window"]["pid"], json!(4242));
+    let degraded = v["degraded"].as_array().unwrap();
+    assert!(
+        degraded.iter().all(|d| d != "semantics:no-focused-element"),
+        "degraded: {degraded:?}"
+    );
+}
+
+#[test]
+fn observe_active_window_fixture_is_reported_verbatim() {
+    let h = Harness::new();
+    let aw = json!({
+        "app": "com.brave.Browser",
+        "name": "Brave Browser",
+        "pid": 912,
+        "title": "Home / X",
+        "bounds": [0.0, 0.0, 1470.0, 919.0],
+        "layer": 0,
+        "source": "cg"
+    });
+    let h = h.with_env("SKYDRIVE_FAKE_ACTIVE_WINDOW", &aw.to_string());
+    h.start_daemon();
+    let v = h.run_json(&["observe", "--json"]);
+    assert_eq!(v["active_window"]["app"], json!("com.brave.Browser"));
+    assert_eq!(v["active_window"]["pid"], json!(912));
+    assert_eq!(v["active_window"]["title"], json!("Home / X"));
+    assert_eq!(
+        v["active_window"]["bounds"],
+        json!([0.0, 0.0, 1470.0, 919.0])
+    );
+    assert_eq!(v["active_window"]["source"], json!("cg"));
+}
+
+#[test]
+fn observe_app_filter_targets_named_app_after_open() {
+    let h = Harness::new();
+    h.start_daemon();
+    // The default fake window is fake.app: asking for Brave fails loudly.
+    let miss = h.run_json(&["observe", "--json", "--app", "com.brave.Browser"]);
+    assert_eq!(miss["ok"], json!(false));
+    assert_eq!(miss["error"]["code"], json!("bad_request"));
+
+    let opened = h.run_json(&[
+        "act",
+        &json!({"open_app": {"bundle_id": "com.brave.Browser", "name": "Brave Browser"}})
+            .to_string(),
+    ]);
+    assert_eq!(opened["ok"], json!(true));
+    assert_eq!(opened["landed"], json!(true));
+    assert_eq!(opened["active_window"]["app"], json!("com.brave.Browser"));
+    assert_eq!(opened["results"][0]["landed"], json!(true));
+    assert!(opened["results"][0]["elapsed_ms"].is_u64());
+    assert!(opened["elapsed_ms"].is_u64());
+
+    let obs = h.run_json(&["observe", "--json", "--app", "com.brave.Browser"]);
+    assert_eq!(obs["ok"], json!(true));
+    assert_eq!(obs["active_window"]["app"], json!("com.brave.Browser"));
+    assert_eq!(obs["focused_window"]["app"], json!("com.brave.Browser"));
+    assert_eq!(obs["focused_window"]["pid"], json!(4242));
+}
+
+#[test]
+fn act_activate_app_reports_landed_elapsed_and_updates_active_window() {
+    let h = Harness::new();
+    let log = h.path("actions.log");
+    let h = h.with_env("SKYDRIVE_FAKE_LOG", log.to_str().unwrap());
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({"activate_app": {"bundle_id": "com.brave.Browser"}}).to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["landed"], json!(true));
+    assert_eq!(out["active_window"]["app"], json!("com.brave.Browser"));
+    let step = &out["results"][0];
+    assert_eq!(step["landed"], json!(true));
+    assert!(step["elapsed_ms"].is_u64());
+    assert!(out["elapsed_ms"].is_u64());
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("\"action\":\"activate_app\""),
+        "actions log: {logged}"
+    );
+}
+
+#[test]
+fn act_activate_app_failure_is_reported_per_step() {
+    let h = Harness::new();
+    let h = h.with_env("SKYDRIVE_FAKE_ACTIVATE_FAILS", "1");
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({"action": {"activate_app": {"name": "Brave Browser"}}}).to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["landed"], json!(false));
+    assert_eq!(out["results"][0]["error"]["code"], json!("timeout"));
+    assert!(out["results"][0]["elapsed_ms"].is_u64());
+}
+
+#[test]
+fn act_wait_action_sleeps_and_reports_elapsed() {
+    let h = Harness::new();
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({"wait": {"ms": 60}, "verify": false}).to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["landed"], json!(true));
+    let elapsed = out["results"][0]["elapsed_ms"].as_u64().unwrap();
+    assert!(elapsed >= 45, "elapsed_ms {elapsed}");
+}
+
+#[test]
+fn act_app_field_activates_before_steps() {
+    let h = Harness::new();
+    let log = h.path("actions.log");
+    let h = h.with_env("SKYDRIVE_FAKE_LOG", log.to_str().unwrap());
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({"app": "Brave Browser", "key": {"chord": ["cmd", "2"]}, "verify": false})
+            .to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["active_window"]["name"], json!("Brave Browser"));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let activate_at = logged
+        .find("\"action\":\"activate_app\"")
+        .expect("activate logged");
+    let key_at = logged.find("\"action\":\"key\"").expect("key logged");
+    assert!(
+        activate_at < key_at,
+        "activate must precede the key: {logged}"
+    );
+}
+
+#[test]
+fn act_return_observation_waits_settle_before_capture() {
+    let h = Harness::new();
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({
+            "key": {"chord": ["cmd", "1"]},
+            "return_observation": true,
+            "settle_ms": 80,
+            "verify": false
+        })
+        .to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["settle_ms"], json!(80));
+    assert!(out["elapsed_ms"].as_u64().unwrap() >= 70);
+    let obs = &out["observation"];
+    assert_eq!(obs["ok"], json!(true));
+    assert_eq!(obs["active_window"]["app"], json!("fake.app"));
+    assert!(obs["observation_id"].as_str().unwrap().starts_with("obs-"));
+}
+
+#[test]
+fn observe_flags_focused_window_mismatch_and_missing_focused_element() {
+    let h = Harness::new();
+    let other = json!({
+        "app": "other.app",
+        "name": "Other",
+        "pid": 9999,
+        "title": "Other Window",
+        "source": "fake"
+    });
+    let h = h
+        .with_env("SKYDRIVE_FAKE_FOCUSED_WINDOW", &other.to_string())
+        .with_env("SKYDRIVE_FAKE_NO_FOCUSED", "1");
+    h.start_daemon();
+    let v = h.run_json(&["observe", "--json"]);
+    let degraded = v["degraded"].as_array().unwrap();
+    assert!(
+        degraded.iter().any(|d| d == "semantics:focus-mismatch"),
+        "degraded: {degraded:?}"
+    );
+    assert!(
+        degraded.iter().any(|d| d == "semantics:no-focused-element"),
+        "degraded: {degraded:?}"
+    );
+    assert_eq!(v["focused"], Value::Null);
+    assert_eq!(v["focused_window"]["pid"], json!(9999));
+}
+
+#[test]
+fn observe_flags_frontmost_resolution_mismatch() {
+    let h = Harness::new();
+    let aw = json!({
+        "app": "com.brave.Browser",
+        "name": "Brave Browser",
+        "pid": 912,
+        "title": "Brave",
+        "bounds": [0.0, 0.0, 1000.0, 800.0],
+        "layer": 0,
+        "source": "cg",
+        "mismatch": "ax=912,workspace=85635,cg=912"
+    });
+    let h = h.with_env("SKYDRIVE_FAKE_ACTIVE_WINDOW", &aw.to_string());
+    h.start_daemon();
+    let v = h.run_json(&["observe", "--json"]);
+    assert_eq!(
+        v["active_window"]["mismatch"],
+        json!("ax=912,workspace=85635,cg=912")
+    );
+    let degraded = v["degraded"].as_array().unwrap();
+    assert!(
+        degraded.iter().any(|d| d == "semantics:frontmost-mismatch"),
+        "degraded: {degraded:?}"
+    );
+}
+
+#[test]
+fn observe_config_defaults_apply_and_args_override() {
+    let h = Harness::new();
+    h.write_config("[observe]\nmax_size = [400, 300]\nformat = \"jpeg\"\n");
+    h.start_daemon();
+    let v = h.run_json(&["observe", "--json"]);
+    assert_eq!(v["format"], json!("jpeg"));
+    assert_eq!(v["image"]["width"], json!(400));
+    assert_eq!(v["image"]["height"], json!(300));
+    let clipped = h.run_json(&[
+        "observe",
+        "--json",
+        "--format",
+        "png",
+        "--max-size",
+        "200x150",
+    ]);
+    assert_eq!(clipped["format"], json!("png"));
+    assert_eq!(clipped["image"]["width"], json!(200));
+    assert_eq!(clipped["image"]["height"], json!(150));
+}
+
+#[test]
+fn persisted_event_log_records_observations_and_actions() {
+    let h = Harness::new();
+    h.start_daemon();
+    let _ = h.run_json(&["observe", "--json", "--no-image"]);
+    let _ = h.run_json(&[
+        "act",
+        &json!({"wait": {"ms": 5}, "verify": false}).to_string(),
+    ]);
+    let log = h.path("data/events.jsonl");
+    let text = std::fs::read_to_string(&log).expect("events.jsonl under SKYDRIVE_HOME/data");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|f| f["kind"] == json!("observe")
+                && f["detail"]["active_window"]["pid"] == json!(4242)),
+        "lines: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|f| f["kind"] == json!("act") && f["detail"]["elapsed_ms"].is_u64()),
+        "lines: {lines:?}"
+    );
+
+    let h2 = Harness::new();
+    h2.write_config("[runtime]\nevents_log = false\n");
+    h2.start_daemon();
+    let _ = h2.run_json(&["observe", "--json", "--no-image"]);
+    assert!(!h2.path("data/events.jsonl").exists());
+}
+
+#[test]
+fn cli_events_from_log_prints_persisted_lines() {
+    let h = Harness::new();
+    h.start_daemon();
+    let _ = h.run_json(&["observe", "--json", "--no-image"]);
+    let out = h.run(&["events", "--from-log"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"kind\":\"observe\""), "stdout: {text}");
+}

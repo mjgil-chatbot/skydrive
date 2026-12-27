@@ -261,6 +261,82 @@ pub enum Action {
         #[serde(rename = "ref")]
         reference: String,
     },
+    /// Bring a running application (and optionally its window) to the front.
+    ActivateApp {
+        #[serde(default)]
+        app: Option<String>,
+        #[serde(default)]
+        bundle_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        pid: Option<u32>,
+    },
+    /// Launch an application if needed and bring it to the front.
+    OpenApp {
+        #[serde(default)]
+        app: Option<String>,
+        #[serde(default)]
+        bundle_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        pid: Option<u32>,
+    },
+    /// Sleep inside an action batch (bounded by the per-step limit).
+    Wait {
+        ms: u64,
+    },
+}
+
+/// Identifies an application: bundle id (macOS), or name/app/pid.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppSelector {
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+impl AppSelector {
+    pub fn new(
+        app: Option<String>,
+        bundle_id: Option<String>,
+        name: Option<String>,
+        pid: Option<u32>,
+    ) -> Self {
+        Self {
+            app,
+            bundle_id,
+            name,
+            pid,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        if let Some(pid) = self.pid {
+            return format!("pid={pid}");
+        }
+        if let Some(bundle) = &self.bundle_id {
+            return format!("bundle_id={bundle}");
+        }
+        if let Some(name) = &self.name {
+            return format!("name={name}");
+        }
+        if let Some(app) = &self.app {
+            return format!("app={app}");
+        }
+        "<empty>".into()
+    }
+
+    /// True when a selector was given at all.
+    pub fn is_empty(&self) -> bool {
+        self.app.is_none() && self.bundle_id.is_none() && self.name.is_none() && self.pid.is_none()
+    }
 }
 
 impl Action {
@@ -276,6 +352,34 @@ impl Action {
             Action::Type { .. } => "type",
             Action::Focus { .. } => "focus",
             Action::Press { .. } => "press",
+            Action::ActivateApp { .. } => "activate_app",
+            Action::OpenApp { .. } => "open_app",
+            Action::Wait { .. } => "wait",
+        }
+    }
+}
+
+impl Action {
+    pub fn selector(&self) -> Option<AppSelector> {
+        match self {
+            Action::ActivateApp {
+                app,
+                bundle_id,
+                name,
+                pid,
+            }
+            | Action::OpenApp {
+                app,
+                bundle_id,
+                name,
+                pid,
+            } => Some(AppSelector::new(
+                app.clone(),
+                bundle_id.clone(),
+                name.clone(),
+                *pid,
+            )),
+            _ => None,
         }
     }
 }
@@ -300,14 +404,14 @@ pub struct ObserveArgs {
     pub include_semantics: bool,
     #[serde(default)]
     pub max_size: Option<[u32; 2]>,
-    #[serde(default = "default_format")]
-    pub format: String,
+    /// Image format; `None` uses `[observe] format` from config (default png).
+    #[serde(default)]
+    pub format: Option<String>,
     #[serde(default)]
     pub text_limit: Option<u32>,
-}
-
-fn default_format() -> String {
-    "png".into()
+    /// Walk this application's focused/main window instead of the ambient frontmost one.
+    #[serde(default)]
+    pub app: Option<String>,
 }
 
 impl Default for ObserveArgs {
@@ -318,8 +422,9 @@ impl Default for ObserveArgs {
             include_image: true,
             include_semantics: true,
             max_size: None,
-            format: "png".into(),
+            format: None,
             text_limit: None,
+            app: None,
         }
     }
 }
@@ -338,6 +443,12 @@ pub struct ActArgs {
     pub verify: bool,
     #[serde(default)]
     pub stop_on_error: bool,
+    /// Activate this application before running the steps (bundle id and/or name).
+    #[serde(default)]
+    pub app: Option<String>,
+    /// Wait this long before the post-action observation (default 120 ms).
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -440,6 +551,85 @@ pub struct StepResult {
     pub landed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
+    /// Wall time spent executing this step, including its verify window.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+/// The frontmost application window, reported with every observation and act reply.
+/// See SPEC §6.1; `source` records how it was resolved (`cg`, `ax`, `workspace`, `fake`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActiveWindowOut {
+    /// Bundle identifier on macOS (`com.brave.Browser`); WM_CLASS/executable on X11.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Localized application name (`Brave Browser`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub pid: u32,
+    /// Window title (best effort; absent for untitled windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Global display points `[x, y, width, height]`, top-left origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f64; 4]>,
+    /// Window layer (0 = normal app window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<i64>,
+    /// How the window was resolved: `cg` | `ax` | `workspace` | `fake`.
+    pub source: String,
+    /// Set when AX / NSWorkspace / CGWindowList disagreed about the frontmost app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<String>,
+}
+
+impl ActiveWindowOut {
+    pub fn fake(pid: u32, app: &str, name: &str, title: &str) -> Self {
+        Self {
+            app: Some(app.into()),
+            name: Some(name.into()),
+            pid,
+            title: Some(title.into()),
+            bounds: Some([0.0, 0.0, 800.0, 600.0]),
+            layer: Some(0),
+            source: "fake".into(),
+            mismatch: None,
+        }
+    }
+
+    /// True when this window belongs to the selector's application.
+    pub fn matches_selector(&self, selector: &AppSelector) -> bool {
+        if let Some(pid) = selector.pid {
+            return self.pid == pid;
+        }
+        let mut wanted: Vec<&str> = Vec::new();
+        for value in [
+            selector.bundle_id.as_deref(),
+            selector.app.as_deref(),
+            selector.name.as_deref(),
+        ] {
+            if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                wanted.push(v);
+            }
+        }
+        if wanted.is_empty() {
+            return false;
+        }
+        let candidates: Vec<&str> = [self.app.as_deref(), self.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .collect();
+        wanted.iter().any(|want| {
+            candidates.iter().any(|have| {
+                have.eq_ignore_ascii_case(want)
+                    || (want.len() >= 3
+                        && have
+                            .to_ascii_lowercase()
+                            .contains(&want.to_ascii_lowercase()))
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -484,5 +674,56 @@ mod tests {
         let value = reply.to_value();
         assert_eq!(value["ok"], Value::Bool(false));
         assert_eq!(value["error"]["code"], Value::String("bad_request".into()));
+    }
+
+    #[test]
+    fn app_actions_parse_and_report_selector() {
+        let activate: Action = serde_json::from_value(
+            serde_json::json!({"activate_app": {"bundle_id": "com.brave.Browser"}}),
+        )
+        .unwrap();
+        assert_eq!(activate.kind(), "activate_app");
+        let selector = activate.selector().unwrap();
+        assert_eq!(selector.bundle_id.as_deref(), Some("com.brave.Browser"));
+        assert!(selector.app.is_none());
+
+        let open: Action =
+            serde_json::from_value(serde_json::json!({"open_app": {"name": "Brave Browser"}}))
+                .unwrap();
+        assert_eq!(open.kind(), "open_app");
+        assert_eq!(
+            open.selector().unwrap().name.as_deref(),
+            Some("Brave Browser")
+        );
+
+        let wait: Action = serde_json::from_value(serde_json::json!({"wait": {"ms": 40}})).unwrap();
+        assert_eq!(wait.kind(), "wait");
+        assert!(wait.selector().is_none());
+    }
+
+    #[test]
+    fn active_window_matches_selectors() {
+        let window = ActiveWindowOut::fake(912, "com.brave.Browser", "Brave Browser", "Home / X");
+        let bundle = AppSelector {
+            bundle_id: Some("COM.BRAVE.BROWSER".into()),
+            ..AppSelector::default()
+        };
+        assert!(window.matches_selector(&bundle));
+        let by_name = AppSelector {
+            name: Some("brave".into()),
+            ..AppSelector::default()
+        };
+        assert!(window.matches_selector(&by_name));
+        let by_pid = AppSelector {
+            pid: Some(912),
+            ..AppSelector::default()
+        };
+        assert!(window.matches_selector(&by_pid));
+        let wrong = AppSelector {
+            app: Some("com.apple.Safari".into()),
+            ..AppSelector::default()
+        };
+        assert!(!window.matches_selector(&wrong));
+        assert!(!window.matches_selector(&AppSelector::default()));
     }
 }

@@ -145,14 +145,18 @@ Read the screen. Never acts.
   "roi": {"x":int,"y":int,"width":int,"height":int} | null,
   "include_image": true,             // false = text/semantics only (cheap for text-only models)
   "include_semantics": true,         // accessibility element table
-  "max_size": [w, h] | null,         // downscaled image cap
-  "format": "png" | "jpeg",          // default png
-  "text_limit": int?                 // cap on semantics text length
+  "max_size": [w, h] | null,         // downscaled image cap; defaults to [observe] max_size
+  "format": "png" | "jpeg",          // defaults to [observe] format (png unless configured)
+  "text_limit": int?,                // cap on semantics text length
+  "app": "string?"                   // walk this app's window instead of ambient frontmost
 }
 // reply (content: one image + one JSON text block)
 {
   "ok": true,
   "monitor_id": "...", "image": {"width":..,"height":..,"scale":..,"origin_x":..,"origin_y":..},
+  "active_window": {"app":"com.brave.Browser","name":"Brave Browser","pid":912,
+                    "title":"Home / X","bounds":[x,y,w,h],"layer":0,"source":"cg"},
+  "focused_window": {"app":"...","name":"...","pid":912,"title":"...","bounds":[x,y,w,h],"source":"cg"},
   "elements": [ {"ref":"e12","role":"AXButton","title":"Search","frame":[x,y,w,h],"enabled":true}, ... ],
   "focused": {"ref":"e4","role":"AXTextField","value":"", "secure": false},
   "captured_at": "rfc3339",
@@ -165,6 +169,18 @@ Rules:
 - The daemon's own HUD is always excluded from the image.
 - Element table entries have `ref`, `role`, `title`, `frame` (screenshot pixels), `enabled`, and (for text fields) `value` unless `secure`.
 - Only the **active window's** tree is enumerated by default (not the whole desktop).
+- `active_window` is the frontmost application window `{app, name, pid, title, bounds, layer, source}`.
+  On macOS the resolver cross-checks `CGWindowListCopyWindowInfo` stacking order (`source:"cg"`),
+  `AXFocusedApplication` (`"ax"`) and `NSWorkspace.frontmostApplication` (`"workspace"`); when they
+  disagree `mismatch` lists the pids and `degraded` gains `semantics:frontmost-mismatch`.
+  `focused_window` is the window the AX walk actually used; a pid difference adds
+  `semantics:focus-mismatch` (only when no `app` filter is set). A successful semantics walk with no
+  focused element reports `focused: null` plus `degraded: ["semantics:no-focused-element"]`.
+- `app` targets a named application: semantics walk that app's focused/main window (macOS by running
+  bundle id / localized name; X11 by WM_CLASS/_NET_WM_PID) and report it in `focused_window`; if no
+  window matches, the reply is an error (`bad_request`), never a silent observation of another app.
+- Payload: clients should send `max_size` (e.g. `[1280, 800]`) and `format: "jpeg"` for full-screen
+  observations; `[observe]` config can set defaults (§10).
 
 ### 6.2 `desktop_act`
 
@@ -178,19 +194,24 @@ Submit one action, or an ordered batch of actions. Never auto-confirms.
   "monitor_id": "string?",
   "return_observation": false,        // include a fresh observation with the reply
   "verify": true,                     // post-action landed check (§7)
-  "stop_on_error": false
+  "stop_on_error": false,
+  "app": "string?",                  // activate this app (bundle id / name) before the steps
+  "settle_ms": int?                  // wait before return_observation capture (default 120, max 2000)
 }
 // action types
 { "move":   {"target": pt} }
 { "click":  {"target": pt, "button":"left|right|middle", "count":1 } }
 { "drag":   {"from": pt, "to": pt, "button":"left" } }
 { "scroll": {"target": pt, "dx": int, "dy": int } }
-{ "key":    {"chord": ["ctrl","shift","t"]} }
+{ "key":    {"chord": ["ctrl","shift","t"]} }   // cmd/command/meta aliases accepted
 { "hold":   {"chord": [...], "duration_ms": int} }
 { "release": {"chord": [...]} }        // release held keys/buttons
 { "type":   {"text": "string", "delay_ms": int? } }
 { "focus":   {"ref": "e12"} }
 { "press":   {"ref": "e12"} }          // accessibility "press" (preferred over click when available)
+{ "activate_app": {"bundle_id":"com.brave.Browser"} }   // or {"name":..} {"app":..} {"pid":..}
+{ "open_app":     {"name":"Brave Browser"} }             // launch if needed, then activate
+{ "wait":         {"ms": int} }                            // sleep inside the batch (≤ 2 s)
 // pt = {"x": number, "y": number, "space": "px"|"norm"} | {"ref":"e12"}
 ```
 
@@ -201,8 +222,11 @@ Reply:
   "ok": true,                   // false only if the request failed; an action that failed to land says landed:false
   "landed": true,
   "observed_change": true,
-  "results": [ {"step":0,"landed":true,"error":null}, ... ],
-  "observation": {...} | null,
+  "elapsed_ms": 214,            // whole call: steps + verify + settle + optional observation
+  "results": [ {"step":0,"landed":true,"error":null,"elapsed_ms":189}, ... ],
+  "active_window": {...} | null, // as §6.1 after the actions
+  "settle_ms": 120,             // present when return_observation = true
+  "observation": {...} | null,  // post-settle observation (active_window, focused_window, elements, image)
   "error": null | {"code":"input_unavailable|element_changed|no_display|daemon_unavailable|timeout", "message":"..."}
 }
 ```
@@ -212,6 +236,15 @@ Rules:
 - Bounded call: a `update` batch of 12 steps × ≤ 2 s each ≤ 25 s, then the daemon returns partial results with remaining steps marked `{landed:false,"error":{"code":"timeout"}}`. It does **not** stop the daemon or the session.
 - If Wayland: `action` returns `input_unavailable` and does not mutate.
 - A failed step does **not** stop the batch unless the client asked `"stop_on_error": true`.
+- `activate_app` / `open_app` land when the resulting `active_window` matches the selector; they return
+  the window, so the caller can verify `active_window.app` before sending app-specific keys.
+  `open_app` launches through the OS (`open -b/-a` on macOS, the executable on X11) and waits for the
+  window (≤ 5 s).
+- `app` on the request activates that application (same selector matching) before step 0, so a single
+  call can focus an app and send keys to it.
+- `return_observation: true` waits `settle_ms` (default 120 ms) after the last step before capturing,
+  so the returned observation reflects the repainted UI (avoids the pre-repaint frame observed with tab
+  switches). `elapsed_ms` then includes the settle and capture.
 
 ### 6.3 `session_status`
 
@@ -352,7 +385,15 @@ recording; a human inspecting a run does.
 ## 9. Event ring (no journal, just the last N)
 
 In-memory ring of the last **512** `SessionFact`s (JSONL), exposed via
-`skydrive events --jsonl --after <seq>`. Fields: `seq`, `ts`, `kind` (`observe|act|act_result|degraded|start|stop_final|record_start|record_stop`), `target`, `landed`, `error`. The ring survives `record` being off and is independent of any recording on disk. `--after N` returns everything after `N` plus `next: seq`.
+`skydrive events --jsonl --after <seq>`. Fields: `seq`, `ts`, `kind` (`observe|act|act_result|degraded|start|stop_final|record_start|record_stop`), `target`, `landed`, `error`, `detail`. The ring survives `record` being off and is independent of any recording on disk. `--after N` returns everything after `N` plus `next: seq`.
+
+**Persisted tail (default on, `[runtime] events_log`).** Every fact is also appended to
+`<data>/events.jsonl` (`~/.local/share/skydrive/events.jsonl`) — one JSON line per fact, no
+images and no typed text. `observe` facts carry `detail.active_window` / `detail.focused_window`
+(`app`, `name`, `pid`, `title`, `source`) and `detail.elements`; `act`/`act_result` facts carry
+`detail.action`, the action fields, `detail.elapsed_ms`, `target` and `landed`. The file rotates to
+`events.jsonl.1` past ~2 MB. This exists so a stopped/failed run can still be diagnosed after the
+daemon's in-memory ring is gone. `skydrive events --from-log [--tail N]` prints it.
 
 ## 10. Configuration (`skydrive.toml`, optional)
 
@@ -375,6 +416,11 @@ type_delay_ms = 0
 [runtime]
 auto_start = true          # daemon start from mcp bridge when socket absent
 log = "off"                # off | stderr | file:<path>
+events_log = true          # append SessionFacts to <data>/events.jsonl (§9)
+
+[observe]                  # defaults for desktop_observe / `skydrive observe`
+max_size = [1280, 800]     # optional downscale cap (default: null = full resolution)
+format = "jpeg"            # png (default) | jpeg
 
 [record]                   # §8 — recording is off unless asked
 enabled = false
@@ -442,9 +488,9 @@ ref or normalized point → `desktop_act` → check `landed` → repeat.
 skydrive daemon start [--foreground] [--log <spec>]   # idempotent; prints pid unless --foreground
 skydrive daemon stop --final                           # the only way to stop the daemon for good
 skydrive daemon status [--json]
-skydrive observe [--json] [--out FILE]                 # one-shot screenshot (+ semantics if present)
-skydrive act '<json>'                                  # one-shot action, --json reply on stdout
-skydrive events [--jsonl] [--after N]
+skydrive observe [--json] [--out FILE] [--max-size WxH] [--format png|jpeg] [--app APP] [--roi x,y,w,h]
+skydrive act '<json>'                                  # one-shot action; bare action or {action|update|app|settle_ms}
+skydrive events [--jsonl] [--after N] [--from-log] [--tail N]
 skydrive record start|stop|status [--json]              # §8; recording is recorded, never blocking
 skydrive replay <dir-or-id> [--json] [--speed N] [--frames none|on-change|all] [--open]
 skydrive doctor [--json]                               # permissions, display, socket, capabilities

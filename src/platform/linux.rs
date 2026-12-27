@@ -6,14 +6,16 @@
 use std::sync::Mutex;
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use super::linux_atspi::Atspi;
 use super::wayland::WaylandPortal;
 use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
-use crate::api::{ApiError, Button, Capabilities, ErrorCode};
+use crate::api::{ActiveWindowOut, ApiError, AppSelector, Button, Capabilities, ErrorCode};
 use crate::keys::{Chord, Modifier};
 
 const KEY_PRESS: u8 = 2;
@@ -192,6 +194,187 @@ impl LinuxBackend {
         *self.keymap.lock().unwrap() = Some(map.clone());
         Ok(map)
     }
+    fn activate_app_x11(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        if selector.is_empty() {
+            return Err(ApiError::bad_request(
+                "activate_app needs app, bundle_id, name, or pid",
+            ));
+        }
+        self.with_conn(|conn| {
+            let root = conn.setup().roots[0].root;
+            let window = x11_find_window(conn, selector).ok_or_else(|| {
+                ApiError::bad_request(format!("no X11 window matches {}", selector.describe()))
+            })?;
+            let atom = conn
+                .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::InputUnavailable, format!("intern_atom: {e}"))
+                })?
+                .reply()
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::InputUnavailable, format!("intern_atom: {e}"))
+                })?
+                .atom;
+            let event = ClientMessageEvent::new(32, window, atom, [1u32, 0, 0, 0, 0]);
+            conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            )
+            .map_err(|e| ApiError::new(ErrorCode::InputUnavailable, format!("send_event: {e}")))?;
+            let _ = conn.flush();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            loop {
+                if let Some(info) = x11_active_window_on(conn) {
+                    if info.matches_selector(selector) {
+                        return Ok(info);
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(ApiError::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "activated {} but the active window did not change",
+                            selector.describe()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        })
+    }
+}
+
+fn x11_intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
+    conn.intern_atom(false, name)
+        .ok()?
+        .reply()
+        .ok()
+        .map(|r| r.atom)
+}
+
+fn x11_property_bytes(
+    conn: &RustConnection,
+    window: u32,
+    property: u32,
+    type_: u32,
+    max: u32,
+) -> Option<Vec<u8>> {
+    let reply = conn
+        .get_property(false, window, property, type_, 0, max)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(reply.value)
+}
+
+/// Best-effort X11 window description (WM_CLASS, _NET_WM_PID, _NET_WM_NAME, geometry).
+fn x11_window_info(conn: &RustConnection, window: u32, root: u32) -> Option<ActiveWindowOut> {
+    if window == 0 {
+        return None;
+    }
+    let wm_class = conn
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut parts = wm_class.value.split(|b| *b == 0).filter(|p| !p.is_empty());
+    let instance = parts.next().map(|p| String::from_utf8_lossy(p).to_string());
+    let class = parts.next().map(|p| String::from_utf8_lossy(p).to_string());
+    let app = class.or(instance);
+
+    let net_name_atom = x11_intern(conn, b"_NET_WM_NAME");
+    let utf8_atom = x11_intern(conn, b"UTF8_STRING");
+    let mut title = None;
+    if let (Some(prop), Some(type_)) = (net_name_atom, utf8_atom) {
+        if let Some(bytes) = x11_property_bytes(conn, window, prop, type_, 256) {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            if !text.trim().is_empty() {
+                title = Some(text);
+            }
+        }
+    }
+    if title.is_none() {
+        let reply = conn
+            .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        if let Some(reply) = reply {
+            let text = String::from_utf8_lossy(&reply.value).to_string();
+            if !text.trim().is_empty() {
+                title = Some(text);
+            }
+        }
+    }
+
+    let pid = x11_intern(conn, b"_NET_WM_PID")
+        .and_then(|atom| {
+            conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()
+        })
+        .and_then(|reply| reply.value32().and_then(|mut it| it.next()))
+        .unwrap_or(0);
+
+    let geo = conn.get_geometry(window).ok()?.reply().ok()?;
+    let translated = conn
+        .translate_coordinates(window, root, 0, 0)
+        .ok()
+        .and_then(|c| c.reply().ok());
+    let (x, y) = translated
+        .map(|t| (t.dst_x as f64, t.dst_y as f64))
+        .unwrap_or((0.0, 0.0));
+
+    Some(ActiveWindowOut {
+        app: app.clone(),
+        name: app,
+        pid,
+        title,
+        bounds: Some([x, y, geo.width as f64, geo.height as f64]),
+        layer: None,
+        source: "x11".into(),
+        mismatch: None,
+    })
+}
+
+fn x11_active_window_on(conn: &RustConnection) -> Option<ActiveWindowOut> {
+    let root = conn.setup().roots[0].root;
+    let atom = x11_intern(conn, b"_NET_ACTIVE_WINDOW")?;
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let window = reply.value32().and_then(|mut it| it.next())?;
+    x11_window_info(conn, window, root)
+}
+
+/// First top-level X11 window whose WM_CLASS/name/pid matches the selector.
+fn x11_find_window(conn: &RustConnection, selector: &AppSelector) -> Option<u32> {
+    let root = conn.setup().roots[0].root;
+    let tree = conn.query_tree(root).ok()?.reply().ok()?;
+    for window in tree.children {
+        if let Some(info) = x11_window_info(conn, window, root) {
+            if info.matches_selector(selector) {
+                return Some(window);
+            }
+        }
+        if let Some(pid) = selector.pid {
+            if let Some(atom) = x11_intern(conn, b"_NET_WM_PID") {
+                let win_pid = conn
+                    .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|reply| reply.value32().and_then(|mut it| it.next()));
+                if win_pid == Some(pid) {
+                    return Some(window);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn fake(
@@ -344,6 +527,78 @@ impl Backend for LinuxBackend {
                     "AT-SPI accessibility bus unavailable (is at-spi2-core running?)",
                 ))
             })
+    }
+
+    fn active_window(&self) -> Option<ActiveWindowOut> {
+        self.with_conn(|conn| Ok(x11_active_window_on(conn)))
+            .ok()
+            .flatten()
+    }
+
+    fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
+        if let Some(wanted) = app {
+            let selector = AppSelector {
+                app: Some(wanted.to_string()),
+                ..AppSelector::default()
+            };
+            match self.active_window() {
+                Some(window) if window.matches_selector(&selector) => {}
+                Some(window) => {
+                    return Err(ApiError::bad_request(format!(
+                        "no window for app '{wanted}' (active: app={:?} name={:?})",
+                        window.app, window.name
+                    )));
+                }
+                None => return Err(ApiError::bad_request("no active window")),
+            }
+        }
+        self.active_window_elements()
+    }
+
+    fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        if self.conn.lock().unwrap().is_none() {
+            return Err(ApiError::new(
+                ErrorCode::InputUnavailable,
+                "activate_app requires X11",
+            ));
+        }
+        self.activate_app_x11(selector)
+    }
+
+    fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        if selector.is_empty() {
+            return Err(ApiError::bad_request(
+                "open_app needs app, bundle_id, name, or pid",
+            ));
+        }
+        if let Ok(existing) = self.activate_app(selector) {
+            return Ok(existing);
+        }
+        let program = selector
+            .app
+            .clone()
+            .or_else(|| selector.name.clone())
+            .or_else(|| selector.bundle_id.clone())
+            .ok_or_else(|| ApiError::bad_request("open_app needs app, bundle_id, or name"))?;
+        std::process::Command::new(&program)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| ApiError::new(ErrorCode::InputUnavailable, format!("open_app: {e}")))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5000);
+        loop {
+            if let Ok(info) = self.activate_app(selector) {
+                return Ok(info);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(ApiError::new(
+                    ErrorCode::Timeout,
+                    format!("{} did not open a window within 5s", selector.describe()),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     fn recheck_element(&self, handle: u64) -> Option<RawElement> {

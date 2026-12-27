@@ -3,8 +3,12 @@
 
 use std::sync::Arc;
 
-use crate::api::{ApiError, Button, Capabilities, DisplayOut, ErrorCode};
+use crate::api::{
+    ActiveWindowOut, ApiError, AppSelector, Button, Capabilities, DisplayOut, ErrorCode,
+};
 use crate::keys::Chord;
+
+pub mod focus;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -300,6 +304,54 @@ pub trait Backend: Send {
     /// Window ids owned by skydrive (the HUD) to exclude from captures.
     fn hud_windows(&self) -> Vec<u64> {
         Vec::new()
+    }
+    /// The frontmost application window (SPEC §6.1 `active_window`). None when the
+    /// backend cannot tell (e.g. no display / no accessibility).
+    fn active_window(&self) -> Option<ActiveWindowOut> {
+        None
+    }
+    /// The window the accessibility walk used. Defaults to `active_window`.
+    fn focused_window(&self) -> Option<ActiveWindowOut> {
+        self.active_window()
+    }
+    /// The window the walk used for an optional app-targeted observation.
+    fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
+        if app.is_some() {
+            None
+        } else {
+            self.focused_window()
+        }
+    }
+    /// Elements of the active window; when `app` is set, walk that application's
+    /// focused/main window instead of relying on ambient frontmost state.
+    fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
+        if app.is_some() {
+            return Err(ApiError::new(
+                ErrorCode::InputUnavailable,
+                "this backend cannot target a specific application for semantics",
+            ));
+        }
+        self.active_window_elements()
+    }
+    /// Bring a running application to the front (macOS: NSRunningApplication activate).
+    fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        Err(ApiError::new(
+            ErrorCode::InputUnavailable,
+            format!(
+                "activate_app is not supported on this backend ({})",
+                selector.describe()
+            ),
+        ))
+    }
+    /// Launch an application if needed and bring it to the front.
+    fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        Err(ApiError::new(
+            ErrorCode::InputUnavailable,
+            format!(
+                "open_app is not supported on this backend ({})",
+                selector.describe()
+            ),
+        ))
     }
 }
 

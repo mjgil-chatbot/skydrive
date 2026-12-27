@@ -13,20 +13,23 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+    CGSize,
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetHeight,
     CGDisplayModeGetPixelHeight, CGDisplayModeGetPixelWidth, CGDisplayModeGetWidth,
     CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventField, CGEventFlags, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation, CGEventType, CGGetOnlineDisplayList, CGMainDisplayID,
-    CGMouseButton, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
-    CGWarpMouseCursorPosition,
+    CGMouseButton, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGRequestScreenCaptureAccess, CGScrollEventUnit, CGWarpMouseCursorPosition,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
+    kCGWindowLayer, kCGWindowName, kCGWindowOwnerPID,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVImageBuffer;
@@ -36,8 +39,9 @@ use objc2_screen_capture_kit::{
     SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
+use super::focus::{FocusCandidate, FocusInputs, resolve_focus};
 use super::{Backend, BgraSource, DisplayInfo, Frame, Permissions, RawElement};
-use crate::api::{ApiError, Button, Capabilities, ErrorCode};
+use crate::api::{ActiveWindowOut, ApiError, AppSelector, Button, Capabilities, ErrorCode};
 use crate::config::Config;
 use crate::keys::{Chord, Modifier};
 
@@ -230,6 +234,13 @@ impl Backend for MacBackend {
     }
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {
+        self.active_window_elements_for(None)
+    }
+
+    fn active_window_elements_for(
+        &self,
+        app_filter: Option<&str>,
+    ) -> Result<Vec<RawElement>, ApiError> {
         if !unsafe { AXIsProcessTrusted() } {
             return Err(ApiError::new(
                 ErrorCode::AccessibilityDenied,
@@ -237,32 +248,32 @@ impl Backend for MacBackend {
             ));
         }
         let system_wide = unsafe { objc2_application_services::AXUIElementCreateSystemWide() };
-        // AXFocusedApplication is sometimes missing (no key window); fall back to
-        // NSWorkspace's frontmost application.
-        let app = match attr_element(&system_wide, "AXFocusedApplication") {
-            Some(app) => app,
+        let app: CFRetained<AXUIElement> = match app_filter {
+            Some(filter) => {
+                let selector = AppSelector {
+                    app: Some(filter.to_string()),
+                    ..AppSelector::default()
+                };
+                let running = find_running_app(&selector).ok_or_else(|| {
+                    ApiError::bad_request(format!("no running application matches '{filter}'"))
+                })?;
+                app_element_for_pid(running.processIdentifier())
+            }
             None => {
-                let workspace = NSWorkspace::sharedWorkspace();
-                let running = workspace.frontmostApplication().ok_or_else(|| {
-                    ApiError::new(
+                // Resolve the frontmost app across AX / NSWorkspace / CGWindowList
+                // stacking order (CG wins, mismatch recorded in `active_window`).
+                let Some(choice) = resolve_focused_window() else {
+                    return Err(ApiError::new(
                         ErrorCode::AccessibilityDenied,
                         "no focused application (accessibility unavailable)",
-                    )
-                })?;
-                let pid = running.processIdentifier();
-                unsafe { objc2_application_services::AXUIElementCreateApplication(pid) }
+                    ));
+                };
+                app_element_for_pid(choice.pid as libc::pid_t)
             }
         };
-        let window = attr_element(&app, "AXFocusedWindow")
-            .or_else(|| attr_element(&app, "AXMainWindow"))
-            .or_else(|| {
-                attr_objects(&app, "AXWindows")
-                    .into_iter()
-                    .find_map(|item| item.downcast::<AXUIElement>().ok())
-            })
-            .ok_or_else(|| {
-                ApiError::new(ErrorCode::NoDisplay, "no focused window for the active app")
-            })?;
+        let window = ax_app_window(&app).ok_or_else(|| {
+            ApiError::new(ErrorCode::NoDisplay, "no focused window for the active app")
+        })?;
 
         let mut registry: HashMap<u64, SendAx> = HashMap::new();
         let mut elements: Vec<RawElement> = Vec::new();
@@ -296,6 +307,144 @@ impl Backend for MacBackend {
         let mut guard = self.registry.lock().unwrap();
         *guard = registry;
         Ok(elements)
+    }
+
+    fn active_window(&self) -> Option<ActiveWindowOut> {
+        resolve_focused_window()
+    }
+
+    fn focused_window(&self) -> Option<ActiveWindowOut> {
+        resolve_focused_window()
+    }
+
+    fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
+        match app {
+            Some(filter) => {
+                let selector = AppSelector {
+                    app: Some(filter.to_string()),
+                    ..AppSelector::default()
+                };
+                let running = find_running_app(&selector)?;
+                let pid = running.processIdentifier() as u32;
+                let mut out = ActiveWindowOut {
+                    app: running.bundleIdentifier().map(|s| s.to_string()),
+                    name: running.localizedName().map(|s| s.to_string()),
+                    pid,
+                    title: None,
+                    bounds: None,
+                    layer: None,
+                    source: "ax-app".into(),
+                    mismatch: None,
+                };
+                let app_el = app_element_for_pid(pid as libc::pid_t);
+                if let Some(window) = ax_app_window(&app_el) {
+                    out.title = attr_string(&window, "AXTitle");
+                    out.bounds = ax_window_frame(&window);
+                    out.layer = Some(0);
+                }
+                Some(out)
+            }
+            None => self.focused_window(),
+        }
+    }
+
+    fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        if selector.is_empty() {
+            return Err(ApiError::bad_request(
+                "activate_app needs app, bundle_id, name, or pid",
+            ));
+        }
+        let running = find_running_app(selector).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "no running application matches {} (use open_app to launch it)",
+                selector.describe()
+            ))
+        })?;
+        let pid = running.processIdentifier();
+        let pid_selector = AppSelector {
+            pid: Some(pid as u32),
+            ..AppSelector::default()
+        };
+        // Already frontmost: report it without asking the OS to re-activate.
+        if let Some(window) = resolve_focused_window() {
+            if window.matches_selector(&pid_selector) {
+                return Ok(window);
+            }
+        }
+        let _ =
+            running.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            if let Some(window) = resolve_focused_window() {
+                if window.matches_selector(&pid_selector) {
+                    return Ok(window);
+                }
+            }
+            if Instant::now() >= deadline {
+                let active = resolve_focused_window()
+                    .map(|w| w.pid.to_string())
+                    .unwrap_or_else(|| "none".into());
+                return Err(ApiError::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "activated {} (pid {pid}) but the frontmost window is still pid {active}",
+                        selector.describe()
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        if selector.is_empty() {
+            return Err(ApiError::bad_request(
+                "open_app needs app, bundle_id, name, or pid",
+            ));
+        }
+        let already_running = find_running_app(selector);
+        if already_running.is_none() {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            let bundle_like = selector
+                .bundle_id
+                .clone()
+                .or_else(|| selector.app.clone().filter(|a| a.contains('.')));
+            if let Some(bundle) = bundle_like {
+                cmd.arg("-b").arg(bundle);
+            } else if let Some(name) = selector.name.clone().or_else(|| selector.app.clone()) {
+                cmd.arg("-a").arg(name);
+            } else {
+                return Err(ApiError::bad_request(
+                    "open_app needs bundle_id, app, or name",
+                ));
+            }
+            let status = cmd.status().map_err(|e| {
+                ApiError::new(ErrorCode::InputUnavailable, format!("open failed: {e}"))
+            })?;
+            if !status.success() {
+                return Err(ApiError::new(
+                    ErrorCode::InputUnavailable,
+                    format!("open exited with {:?}", status.code()),
+                ));
+            }
+            let deadline = Instant::now() + Duration::from_millis(5000);
+            loop {
+                if find_running_app(selector).is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(ApiError::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "{} did not appear within 5s of launching",
+                            selector.describe()
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+        self.activate_app(selector)
     }
 
     fn recheck_element(&self, handle: u64) -> Option<RawElement> {
@@ -1160,6 +1309,248 @@ fn keycode(key: &str) -> Option<u16> {
         _ => return None,
     };
     Some(code)
+}
+
+// ------------------------------------------------------- frontmost app helpers
+
+fn running_candidate(app: &NSRunningApplication) -> FocusCandidate {
+    FocusCandidate {
+        pid: app.processIdentifier().max(0) as u32,
+        app: app.bundleIdentifier().map(|s| s.to_string()),
+        name: app.localizedName().map(|s| s.to_string()),
+        title: None,
+        bounds: None,
+        layer: None,
+    }
+}
+
+fn app_element_for_pid(pid: libc::pid_t) -> CFRetained<AXUIElement> {
+    unsafe { objc2_application_services::AXUIElementCreateApplication(pid) }
+}
+
+fn ax_focused_application(system_wide: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
+    attr_element(system_wide, "AXFocusedApplication")
+}
+
+fn ax_app_pid(app: &AXUIElement) -> Option<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let ptr = NonNull::new(&mut pid as *mut libc::pid_t)?;
+    let err = unsafe { app.pid(ptr) };
+    if err == AXError::Success && pid > 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Focused/main window of an application element (falls back to its first window).
+fn ax_app_window(app: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
+    attr_element(app, "AXFocusedWindow")
+        .or_else(|| attr_element(app, "AXMainWindow"))
+        .or_else(|| {
+            attr_objects(app, "AXWindows")
+                .into_iter()
+                .find_map(|item| item.downcast::<AXUIElement>().ok())
+        })
+}
+
+fn ax_window_frame(window: &AXUIElement) -> Option<[f64; 4]> {
+    let pos = attr_point(window, "AXPosition")?;
+    let size = attr_size(window, "AXSize")?;
+    Some([pos.x, pos.y, size.width, size.height])
+}
+
+fn ax_focus_candidate() -> Option<FocusCandidate> {
+    let system_wide = unsafe { objc2_application_services::AXUIElementCreateSystemWide() };
+    let app = ax_focused_application(&system_wide)?;
+    let pid = ax_app_pid(&app)?;
+    let mut candidate = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .map(|running| running_candidate(&running))
+        .unwrap_or_else(|| FocusCandidate::new(pid as u32));
+    if candidate.pid == 0 {
+        candidate.pid = pid as u32;
+    }
+    if let Some(window) = ax_app_window(&app) {
+        if candidate.title.is_none() {
+            candidate.title = attr_string(&window, "AXTitle");
+        }
+        if candidate.bounds.is_none() {
+            candidate.bounds = ax_window_frame(&window);
+        }
+    }
+    Some(candidate)
+}
+
+fn workspace_focus_candidate() -> Option<FocusCandidate> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    workspace
+        .frontmostApplication()
+        .map(|app| running_candidate(&app))
+}
+
+/// First normal-layer (layer 0) on-screen window in CGWindowList front-to-back order.
+fn cg_front_window() -> Option<FocusCandidate> {
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+    let typed: &CFArray<CFType> = unsafe { list.as_opaque().cast_unchecked::<CFType>() };
+    let (key_layer, key_pid, key_name, key_bounds) = unsafe {
+        (
+            kCGWindowLayer,
+            kCGWindowOwnerPID,
+            kCGWindowName,
+            kCGWindowBounds,
+        )
+    };
+    for item in typed.iter() {
+        let Ok(dict) = item.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let dict: &CFDictionary<CFString, CFType> = unsafe { dict.cast_unchecked() };
+        let layer = dict
+            .get(key_layer)
+            .and_then(|v| v.downcast::<CFNumber>().ok())
+            .and_then(|n| n.as_i64());
+        if layer != Some(0) {
+            continue;
+        }
+        let Some(pid) = dict
+            .get(key_pid)
+            .and_then(|v| v.downcast::<CFNumber>().ok())
+            .and_then(|n| n.as_i64())
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let title = dict
+            .get(key_name)
+            .and_then(|v| v.downcast::<CFString>().ok())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let bounds = dict
+            .get(key_bounds)
+            .and_then(|v| v.downcast::<CFDictionary>().ok())
+            .and_then(|bd| {
+                let mut rect = CGRect::default();
+                let ok = unsafe {
+                    CGRectMakeWithDictionaryRepresentation(Some(bd.as_opaque()), &mut rect)
+                };
+                if ok && rect.size.width > 0.0 && rect.size.height > 0.0 {
+                    Some([
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height,
+                    ])
+                } else {
+                    None
+                }
+            });
+        if bounds.is_none() {
+            continue;
+        }
+        let running =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t);
+        let mut candidate = running
+            .as_deref()
+            .map(running_candidate)
+            .unwrap_or_else(|| FocusCandidate::new(pid as u32));
+        candidate.pid = pid as u32;
+        candidate.title = title;
+        candidate.bounds = bounds;
+        candidate.layer = layer;
+        return Some(candidate);
+    }
+    None
+}
+
+fn resolve_focused_window() -> Option<ActiveWindowOut> {
+    let cg = cg_front_window();
+    if let Some(cg) = &cg {
+        // The physically frontmost window is already known; only ask AX/NSWorkspace
+        // for the disagreement note (cheaper than a full AX walk).
+        let ax = ax_focus_candidate();
+        let workspace = workspace_focus_candidate();
+        let mut out = resolve_focus(&FocusInputs {
+            ax,
+            workspace,
+            cg: Some(cg.clone()),
+        })?;
+        enrich_from_running(&mut out);
+        return Some(out);
+    }
+    let inputs = FocusInputs {
+        ax: ax_focus_candidate(),
+        workspace: workspace_focus_candidate(),
+        cg: None,
+    };
+    let mut out = resolve_focus(&inputs)?;
+    enrich_from_running(&mut out);
+    Some(out)
+}
+
+fn enrich_from_running(out: &mut ActiveWindowOut) {
+    if out.app.is_some() && out.name.is_some() {
+        return;
+    }
+    if let Some(running) =
+        NSRunningApplication::runningApplicationWithProcessIdentifier(out.pid as libc::pid_t)
+    {
+        if out.app.is_none() {
+            out.app = running.bundleIdentifier().map(|s| s.to_string());
+        }
+        if out.name.is_none() {
+            out.name = running.localizedName().map(|s| s.to_string());
+        }
+    }
+}
+
+fn selector_matches_running(app: &NSRunningApplication, selector: &AppSelector) -> bool {
+    if let Some(pid) = selector.pid {
+        if app.processIdentifier() != pid as libc::pid_t {
+            return false;
+        }
+    }
+    let mut wanted: Vec<String> = Vec::new();
+    for value in [
+        selector.bundle_id.as_deref(),
+        selector.app.as_deref(),
+        selector.name.as_deref(),
+    ] {
+        if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            wanted.push(v.to_ascii_lowercase());
+        }
+    }
+    if wanted.is_empty() {
+        return selector.pid.is_some();
+    }
+    let candidates: Vec<String> = [
+        app.bundleIdentifier().map(|s| s.to_string()),
+        app.localizedName().map(|s| s.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .map(|v| v.to_ascii_lowercase())
+    .collect();
+    wanted.iter().any(|want| {
+        candidates
+            .iter()
+            .any(|have| have == want || (want.len() >= 3 && have.contains(want)))
+    })
+}
+
+fn find_running_app(selector: &AppSelector) -> Option<Retained<NSRunningApplication>> {
+    if let Some(pid) = selector.pid {
+        return NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t);
+    }
+    let workspace = NSWorkspace::sharedWorkspace();
+    for app in workspace.runningApplications().iter() {
+        if selector_matches_running(&app, selector) {
+            return Some(app);
+        }
+    }
+    None
 }
 
 // ----------------------------------------------------------------- AX helpers

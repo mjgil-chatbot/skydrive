@@ -33,6 +33,10 @@ const STEP_BOUND: Duration = Duration::from_secs(2);
 const HOLD_MAX_MS: u64 = 2000;
 const VERIFY_WINDOW: Duration = Duration::from_millis(300);
 const VERIFY_POLL: Duration = Duration::from_millis(30);
+/// Default wait between the last action and the `return_observation` capture.
+const OBSERVE_SETTLE_MS: u64 = 120;
+const SETTLE_MAX_MS: u64 = 2000;
+const EVENTS_LOG_MAX_BYTES: u64 = 2_000_000;
 
 #[derive(Debug, Clone)]
 pub struct StoredElement {
@@ -140,7 +144,43 @@ impl Daemon {
             .ring
             .record(kind, target, landed, error, observation_id, detail);
         self.recorder.record_fact(&fact);
+        self.persist_event(&fact);
         fact
+    }
+
+    /// Append a fact to `<data>/events.jsonl` so a stopped run can be inspected later.
+    fn persist_event(&self, fact: &SessionFact) {
+        if !self.cfg.runtime.events_log {
+            return;
+        }
+        let path = paths::events_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > EVENTS_LOG_MAX_BYTES {
+                let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+            }
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            if let Ok(line) = serde_json::to_string(fact) {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+
+    fn sleep_cancelable(&self, ms: u64) {
+        let mut remaining = ms;
+        while remaining > 0 && !self.control.is_cancelled() {
+            let slice = remaining.min(25);
+            std::thread::sleep(Duration::from_millis(slice));
+            remaining -= slice;
+        }
     }
 
     fn degraded_list(&self, displays: &[DisplayInfo]) -> Vec<String> {
@@ -507,8 +547,9 @@ impl Daemon {
         };
 
         // Downscale on demand; BGRA-backed frames are sampled directly without a
-        // full RGBA conversion.
-        let downscaled: Option<(Vec<u8>, u32, u32)> = match (&source_frame, args.max_size) {
+        // full RGBA conversion. `max_size` falls back to `[observe] max_size`.
+        let effective_max_size = args.max_size.or(self.cfg.observe.max_size);
+        let downscaled: Option<(Vec<u8>, u32, u32)> = match (&source_frame, effective_max_size) {
             (Some(source), Some([mw, mh])) => Some(source.downscale(mw, mh)?),
             _ => None,
         };
@@ -528,13 +569,21 @@ impl Daemon {
         let mut focused: Option<FocusedOut> = None;
         let mut stored: HashMap<String, StoredElement> = HashMap::new();
 
+        let semantics_requested = args.include_semantics && self.backend.capabilities().semantics;
         let mut semantics_error: Option<String> = None;
-        if args.include_semantics && self.backend.capabilities().semantics {
-            match self.backend.active_window_elements() {
+        let mut focused_window: Option<ActiveWindowOut> = None;
+        if semantics_requested {
+            match self.backend.active_window_elements_for(args.app.as_deref()) {
                 Err(e) => {
+                    // An explicit app filter must fail loudly rather than degrade:
+                    // otherwise the reply looks like an observation of another app.
+                    if args.app.is_some() {
+                        return Err(e);
+                    }
                     semantics_error = Some(format!("semantics:{}", e.code.as_str()));
                 }
                 Ok(raw_elements) => {
+                    focused_window = self.backend.focused_window_for(args.app.as_deref());
                     for (index, raw) in raw_elements.into_iter().enumerate() {
                         let reference = format!("e{}", index + 1);
                         let (px, py) =
@@ -584,12 +633,17 @@ impl Daemon {
             }
         }
         self.stored_elements = stored;
+        let active_window = self.backend.active_window();
 
         self.observation_counter += 1;
         let observation_id = format!("obs-{:06}", self.observation_counter);
         let captured_at = now_rfc3339();
 
-        let requested_format = args.format.to_ascii_lowercase();
+        let requested_format = args
+            .format
+            .clone()
+            .unwrap_or_else(|| self.cfg.observe.format.clone())
+            .to_ascii_lowercase();
         let (format_name, mime, frame_ext) = match requested_format.as_str() {
             "png" => ("png", "image/png", "png"),
             "jpeg" | "jpg" => ("jpeg", "image/jpeg", "jpg"),
@@ -634,6 +688,8 @@ impl Daemon {
                 "height": out_dims.1,
                 "roi_origin": roi_origin,
                 "elements": elements.len(),
+                "active_window": active_window_detail(active_window.as_ref()),
+                "focused_window": active_window_detail(focused_window.as_ref()),
             })),
         );
 
@@ -672,10 +728,41 @@ impl Daemon {
                 None => Value::Null,
             },
         );
+        out.insert(
+            "active_window".into(),
+            match &active_window {
+                Some(w) => serde_json::to_value(w).unwrap(),
+                None => Value::Null,
+            },
+        );
+        out.insert(
+            "focused_window".into(),
+            match &focused_window {
+                Some(w) => serde_json::to_value(w).unwrap(),
+                None => Value::Null,
+            },
+        );
         out.insert("captured_at".into(), json!(captured_at));
         let mut degraded = self.degraded_list(&displays);
         if let Some(err) = &semantics_error {
             degraded.push(err.clone());
+        }
+        if semantics_requested && semantics_error.is_none() {
+            if let Some(aw) = &active_window {
+                if aw.mismatch.is_some() {
+                    degraded.push("semantics:frontmost-mismatch".into());
+                }
+            }
+            if args.app.is_none() {
+                if let (Some(aw), Some(fw)) = (&active_window, &focused_window) {
+                    if aw.pid != fw.pid {
+                        degraded.push("semantics:focus-mismatch".into());
+                    }
+                }
+            }
+            if focused.is_none() {
+                degraded.push("semantics:no-focused-element".into());
+            }
         }
         out.insert("degraded".into(), json!(degraded));
         out.insert("observation_id".into(), json!(observation_id));
@@ -741,6 +828,14 @@ impl Daemon {
         self.control.reset();
         let displays = self.all_displays()?;
         let display = self.pick_display(&displays, args.monitor_id.as_deref())?;
+        let batch_started = Instant::now();
+        if let Some(app) = args.app.as_deref() {
+            let selector = AppSelector {
+                app: Some(app.to_string()),
+                ..AppSelector::default()
+            };
+            self.backend.activate_app(&selector)?;
+        }
         let deadline = Instant::now() + BATCH_DEADLINE;
         let mut results: Vec<StepResult> = Vec::new();
         let mut stop = false;
@@ -754,6 +849,7 @@ impl Daemon {
                         ErrorCode::BadRequest,
                         "cancelled by session_stop",
                     )),
+                    elapsed_ms: 0,
                 });
                 continue;
             }
@@ -765,6 +861,7 @@ impl Daemon {
                         ErrorCode::BadRequest,
                         "skipped: stop_on_error",
                     )),
+                    elapsed_ms: 0,
                 });
                 continue;
             }
@@ -776,11 +873,13 @@ impl Daemon {
                         ErrorCode::Timeout,
                         "batch time bound exceeded",
                     )),
+                    elapsed_ms: 0,
                 });
                 continue;
             }
             let step_start = Instant::now();
             let outcome = self.exec_step(action, &display, args.verify);
+            let elapsed_ms = step_start.elapsed().as_millis() as u64;
             let outcome = match outcome {
                 Ok(_) if step_start.elapsed() > STEP_BOUND => Err(ApiError::new(
                     ErrorCode::Timeout,
@@ -793,12 +892,14 @@ impl Daemon {
                     step: index,
                     landed,
                     error: None,
+                    elapsed_ms,
                 }),
                 Err(e) => {
                     results.push(StepResult {
                         step: index,
                         landed: Some(false),
                         error: Some(e),
+                        elapsed_ms,
                     });
                     if args.stop_on_error {
                         stop = true;
@@ -812,14 +913,31 @@ impl Daemon {
             .all(|r| r.error.is_none() && r.landed != Some(false));
         let any_change = results.iter().any(|r| r.landed == Some(true));
 
+        let active_window = self.backend.active_window();
         let mut body = serde_json::Map::new();
         body.insert("landed".into(), json!(landed_all));
         body.insert("observed_change".into(), json!(any_change));
         body.insert("results".into(), serde_json::to_value(&results).unwrap());
         body.insert("error".into(), Value::Null);
+        body.insert(
+            "active_window".into(),
+            match &active_window {
+                Some(w) => serde_json::to_value(w).unwrap(),
+                None => Value::Null,
+            },
+        );
         if args.return_observation {
+            // Let the UI repaint before capturing, otherwise `observation` can be the
+            // pre-action frame (the "pre-repaint" trap seen with tab switches).
+            let settle_ms = args
+                .settle_ms
+                .unwrap_or(OBSERVE_SETTLE_MS)
+                .min(SETTLE_MAX_MS);
+            self.sleep_cancelable(settle_ms);
+            body.insert("settle_ms".into(), json!(settle_ms));
             let observe_args = ObserveArgs {
                 monitor_id: Some(display.monitor_id.clone()),
+                app: args.app.clone(),
                 ..ObserveArgs::default()
             };
             match self.observe(&observe_args) {
@@ -834,6 +952,9 @@ impl Daemon {
         } else {
             body.insert("observation".into(), Value::Null);
         }
+        // Total wall time includes settle + the optional post-action observation.
+        let total_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+        body.insert("elapsed_ms".into(), json!(total_elapsed_ms));
         Ok(Value::Object(body))
     }
 
@@ -936,6 +1057,7 @@ impl Daemon {
         }
 
         let kind = action.kind();
+        let step_started = Instant::now();
         let target_desc: String;
         let record_detail: Value;
 
@@ -1092,7 +1214,44 @@ impl Daemon {
                     Ok(None)
                 }
             }
+            Action::ActivateApp {
+                app,
+                bundle_id,
+                name,
+                pid,
+            } => {
+                let selector = AppSelector::new(app.clone(), bundle_id.clone(), name.clone(), *pid);
+                target_desc = format!("activate_app {}", selector.describe());
+                record_detail = json!({"action": kind, "selector": selector.describe()});
+                let window = self.backend.activate_app(&selector)?;
+                Ok(Some(window.matches_selector(&selector)))
+            }
+            Action::OpenApp {
+                app,
+                bundle_id,
+                name,
+                pid,
+            } => {
+                let selector = AppSelector::new(app.clone(), bundle_id.clone(), name.clone(), *pid);
+                target_desc = format!("open_app {}", selector.describe());
+                record_detail = json!({"action": kind, "selector": selector.describe()});
+                let window = self.backend.open_app(&selector)?;
+                Ok(Some(window.matches_selector(&selector)))
+            }
+            Action::Wait { ms } => {
+                let bounded = (*ms).min(STEP_BOUND.as_millis() as u64);
+                target_desc = format!("wait {bounded}ms");
+                record_detail = json!({"action": kind, "ms": bounded});
+                self.sleep_cancelable(bounded);
+                Ok(Some(true))
+            }
         };
+
+        let elapsed_ms = step_started.elapsed().as_millis() as u64;
+        let mut act_detail = record_detail.clone();
+        if let Some(obj) = act_detail.as_object_mut() {
+            obj.insert("elapsed_ms".into(), json!(elapsed_ms));
+        }
 
         match &outcome {
             Ok(landed) => {
@@ -1102,7 +1261,7 @@ impl Daemon {
                     *landed,
                     None,
                     None,
-                    Some(record_detail.clone()),
+                    Some(act_detail.clone()),
                 );
                 self.emit(
                     FactKind::ActResult,
@@ -1110,7 +1269,7 @@ impl Daemon {
                     *landed,
                     None,
                     None,
-                    None,
+                    Some(json!({"action": kind, "elapsed_ms": elapsed_ms})),
                 );
                 self.hud.set_status(format!("skydrive · {kind}"));
             }
@@ -1121,7 +1280,7 @@ impl Daemon {
                     Some(false),
                     Some(e.code.as_str().to_string()),
                     None,
-                    Some(record_detail.clone()),
+                    Some(act_detail.clone()),
                 );
                 self.emit(
                     FactKind::ActResult,
@@ -1129,7 +1288,7 @@ impl Daemon {
                     Some(false),
                     Some(e.code.as_str().to_string()),
                     None,
-                    None,
+                    Some(json!({"action": kind, "elapsed_ms": elapsed_ms})),
                 );
             }
         }
@@ -1541,3 +1700,17 @@ impl ErrorCode {
 
 // Used by the server loop to share one daemon across connections.
 pub type SharedDaemon = Arc<std::sync::Mutex<Daemon>>;
+
+/// Compact active-window description stored in facts/events (never in API replies).
+fn active_window_detail(window: Option<&ActiveWindowOut>) -> Value {
+    match window {
+        Some(w) => json!({
+            "app": w.app,
+            "name": w.name,
+            "pid": w.pid,
+            "title": w.title,
+            "source": w.source,
+        }),
+        None => Value::Null,
+    }
+}

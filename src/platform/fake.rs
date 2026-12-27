@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
-use crate::api::{ApiError, Button, Capabilities, ErrorCode};
+use crate::api::{ActiveWindowOut, ApiError, AppSelector, Button, Capabilities, ErrorCode};
 use crate::keys::Chord;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +50,7 @@ pub struct FakeBackend {
     displays_override: Mutex<Option<Vec<DisplayInfo>>>,
     pressed: Mutex<HashSet<u64>>,
     focused_override: Mutex<Option<u64>>,
+    active_window_override: Mutex<Option<ActiveWindowOut>>,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -96,7 +97,69 @@ impl FakeBackend {
             displays_override: Mutex::new(displays_override),
             pressed: Mutex::new(HashSet::new()),
             focused_override: Mutex::new(None),
+            active_window_override: Mutex::new(None),
         }
+    }
+
+    /// `SKYDRIVE_FAKE_ACTIVE_WINDOW` (JSON) overrides the default fixture window.
+    fn fixture_active_window() -> ActiveWindowOut {
+        if let Ok(raw) = std::env::var("SKYDRIVE_FAKE_ACTIVE_WINDOW") {
+            if let Ok(parsed) = serde_json::from_str::<ActiveWindowOut>(&raw) {
+                return parsed;
+            }
+        }
+        ActiveWindowOut::fake(4242, "fake.app", "Fake App", "Fake Window")
+    }
+
+    fn fixture_focused_window() -> Option<ActiveWindowOut> {
+        std::env::var("SKYDRIVE_FAKE_FOCUSED_WINDOW")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ActiveWindowOut>(&raw).ok())
+    }
+
+    fn drop_focused_elements(&self) -> bool {
+        env_flag("SKYDRIVE_FAKE_NO_FOCUSED")
+    }
+
+    fn activate_for(
+        &self,
+        selector: &AppSelector,
+        action: &str,
+    ) -> Result<ActiveWindowOut, ApiError> {
+        if selector.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "{action} needs app, bundle_id, name, or pid"
+            )));
+        }
+        if env_flag("SKYDRIVE_FAKE_ACTIVATE_FAILS") {
+            return Err(ApiError::new(
+                ErrorCode::Timeout,
+                format!("{action} failed: application did not come to the front"),
+            ));
+        }
+        let bundle = selector
+            .bundle_id
+            .clone()
+            .or_else(|| selector.app.clone())
+            .or_else(|| selector.name.clone());
+        let name = selector
+            .name
+            .clone()
+            .or_else(|| selector.app.clone())
+            .or(bundle.clone());
+        let window = ActiveWindowOut {
+            app: bundle,
+            name,
+            pid: selector.pid.unwrap_or(4242),
+            title: Some("Fake Window".into()),
+            bounds: Some([0.0, 0.0, 800.0, 600.0]),
+            layer: Some(0),
+            source: format!("fake-{action}"),
+            mismatch: None,
+        };
+        *self.active_window_override.lock().unwrap() = Some(window.clone());
+        self.log(json!({"action": action, "selector": selector.describe(), "pid": window.pid}));
+        Ok(window)
     }
 
     fn maybe_slow(&self) {
@@ -116,6 +179,9 @@ impl FakeBackend {
                 }
                 if let Some(h) = focused_override {
                     e.focused = h == e.handle;
+                }
+                if self.drop_focused_elements() {
+                    e.focused = false;
                 }
                 e
             })
@@ -163,9 +229,13 @@ impl FakeBackend {
                     enabled: e.enabled,
                     value: e.value,
                     secure: e.secure,
-                    focused: match focused_override {
-                        Some(h) => h == handle,
-                        None => e.focused,
+                    focused: if self.drop_focused_elements() {
+                        false
+                    } else {
+                        match focused_override {
+                            Some(h) => h == handle,
+                            None => e.focused,
+                        }
                     },
                 }
             })
@@ -277,6 +347,59 @@ impl Backend for FakeBackend {
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {
         Ok(self.elements())
+    }
+
+    fn active_window(&self) -> Option<ActiveWindowOut> {
+        if let Some(window) = self.active_window_override.lock().unwrap().clone() {
+            return Some(window);
+        }
+        Some(Self::fixture_active_window())
+    }
+
+    fn focused_window(&self) -> Option<ActiveWindowOut> {
+        Self::fixture_focused_window().or_else(|| self.active_window())
+    }
+
+    fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
+        match app {
+            Some(wanted) => {
+                let selector = AppSelector {
+                    app: Some(wanted.to_string()),
+                    ..AppSelector::default()
+                };
+                self.active_window()
+                    .filter(|w| w.matches_selector(&selector))
+            }
+            None => self.focused_window(),
+        }
+    }
+
+    fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
+        if let Some(wanted) = app {
+            let selector = AppSelector {
+                app: Some(wanted.to_string()),
+                ..AppSelector::default()
+            };
+            match self.active_window() {
+                Some(window) if window.matches_selector(&selector) => {}
+                Some(window) => {
+                    return Err(ApiError::bad_request(format!(
+                        "no window for app '{wanted}' (active: app={:?} name={:?})",
+                        window.app, window.name
+                    )));
+                }
+                None => return Err(ApiError::bad_request("no active window")),
+            }
+        }
+        Ok(self.elements())
+    }
+
+    fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        self.activate_for(selector, "activate_app")
+    }
+
+    fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
+        self.activate_for(selector, "open_app")
     }
 
     fn recheck_element(&self, handle: u64) -> Option<RawElement> {

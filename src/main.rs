@@ -71,9 +71,12 @@ enum Commands {
         /// Downscale cap as WxH
         #[arg(long)]
         max_size: Option<String>,
-        /// Image format: png (default) or jpeg
-        #[arg(long, default_value = "png")]
-        format: String,
+        /// Image format: png or jpeg (default: [observe] format from config, png)
+        #[arg(long)]
+        format: Option<String>,
+        /// Walk this application's focused/main window (bundle id or name)
+        #[arg(long)]
+        app: Option<String>,
     },
     /// One-shot action: JSON action object or {"action":...}/{"update":[...]}
     Act {
@@ -90,6 +93,12 @@ enum Commands {
         json: bool,
         #[arg(long, default_value_t = 0)]
         after: u64,
+        /// Read the persisted event log instead of the live ring
+        #[arg(long)]
+        from_log: bool,
+        /// With --from-log: how many trailing lines to show (0 = all)
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
     },
     /// Recording: start | stop | status
     Record {
@@ -245,12 +254,14 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             no_semantics,
             max_size,
             format,
+            app,
         } => {
             let mut args = ObserveArgs {
                 monitor_id: monitor,
                 include_image: !no_image || out.is_some(),
                 include_semantics: !no_semantics,
                 format,
+                app,
                 ..ObserveArgs::default()
             };
             if let Some(raw) = roi {
@@ -329,6 +340,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                                 | "type"
                                 | "focus"
                                 | "press"
+                                | "activate_app"
+                                | "open_app"
+                                | "wait"
                         )
                     });
                     match action_key {
@@ -352,7 +366,27 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             println!("{}", serde_json::to_string_pretty(&reply.to_value())?);
             Ok(if reply.ok { 0 } else { 1 })
         }
-        Commands::Events { jsonl, json, after } => {
+        Commands::Events {
+            jsonl,
+            json,
+            after,
+            from_log,
+            tail,
+        } => {
+            if from_log {
+                let path = paths::events_log_path();
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                let start = if tail > 0 && lines.len() > tail {
+                    lines.len() - tail
+                } else {
+                    0
+                };
+                for line in &lines[start..] {
+                    println!("{line}");
+                }
+                return Ok(0);
+            }
             let reply = match server::request(OP_EVENTS, json!({"after": after})) {
                 Ok(r) => r,
                 Err(e) => return Ok(report_api_error(&e)),
@@ -753,6 +787,24 @@ fn print_observe_summary(value: &Value, out: Option<&std::path::Path>) {
         "observation_id={}",
         value["observation_id"].as_str().unwrap_or("-")
     );
+    for key in ["active_window", "focused_window"] {
+        let w = &value[key];
+        if !w.is_null() {
+            println!(
+                "{} app={} name={} pid={} title={:?} source={}{}",
+                key,
+                w["app"].as_str().unwrap_or("-"),
+                w["name"].as_str().unwrap_or("-"),
+                w["pid"],
+                w["title"].as_str().unwrap_or(""),
+                w["source"].as_str().unwrap_or("-"),
+                w["mismatch"]
+                    .as_str()
+                    .map(|m| format!(" mismatch={m}"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
     if let Some(elements) = value["elements"].as_array() {
         for el in elements {
             println!(
