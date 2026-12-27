@@ -12,6 +12,8 @@ pub mod linux;
 pub mod linux_atspi;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 
 pub mod fake;
 

@@ -1,7 +1,7 @@
 // 0BSD — see LICENSE.
-//! Linux backend: X11 capture (GetImage) + XTest input. AT-SPI semantics are not
-//! implemented yet (reported as `accessibility_denied`; capture/input still work).
-//! A Wayland session without X11 reports `no_display`.
+//! Linux backend: X11 capture (GetImage) + XTest input + AT-SPI2 semantics (D-Bus).
+//! A Wayland session without X11 captures through the desktop portal's Screenshot
+//! interface (capture-only; input reports `input_unavailable`).
 
 use std::sync::Mutex;
 
@@ -11,6 +11,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use super::linux_atspi::Atspi;
+use super::wayland::WaylandPortal;
 use super::{Backend, DisplayInfo, Frame, Permissions, RawElement};
 use crate::api::{ApiError, Button, Capabilities, ErrorCode};
 use crate::keys::{Chord, Modifier};
@@ -25,6 +26,9 @@ pub struct LinuxBackend {
     conn: Mutex<Option<RustConnection>>,
     keymap: Mutex<Option<Keymap>>,
     atspi: Mutex<Option<Atspi>>,
+    /// Outer Option = connect attempted; inner = connected portal client.
+    portal: Mutex<Option<Option<WaylandPortal>>>,
+    wayland_dims: Mutex<(u32, u32)>,
 }
 
 #[derive(Clone)]
@@ -54,6 +58,8 @@ impl LinuxBackend {
             conn: Mutex::new(conn),
             keymap: Mutex::new(None),
             atspi: Mutex::new(None),
+            portal: Mutex::new(None),
+            wayland_dims: Mutex::new((1920, 1080)),
         }
     }
 
@@ -82,6 +88,78 @@ impl LinuxBackend {
 
     fn atspi_available(&self) -> bool {
         self.with_atspi(|_| ()).is_some()
+    }
+
+    fn with_portal<T>(&self, f: impl FnOnce(&WaylandPortal) -> T) -> Option<T> {
+        let mut guard = self.portal.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(WaylandPortal::connect());
+        }
+        guard.as_ref().and_then(|portal| portal.as_ref()).map(f)
+    }
+
+    fn portal_available(&self) -> bool {
+        self.with_portal(|_| ()).is_some()
+    }
+
+    fn is_wayland(&self) -> bool {
+        self.conn.lock().unwrap().is_none()
+            && (std::env::var_os("WAYLAND_DISPLAY").is_some() || self.portal_available())
+    }
+
+    fn x11_capture(&self, display: &DisplayInfo) -> Result<Frame, ApiError> {
+        self.with_conn(|conn| {
+            let root = display
+                .display_id
+                .parse::<u32>()
+                .map_err(|_| ApiError::new(ErrorCode::NoDisplay, "invalid root window"))?;
+            let reply = conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    root,
+                    0,
+                    0,
+                    display.width as u16,
+                    display.height as u16,
+                    !0u32,
+                )
+                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, format!("GetImage: {e}")))?
+                .reply()
+                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, format!("GetImage: {e}")))?;
+            let setup = conn.setup();
+            let lsb_first =
+                setup.image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
+            let bytes_per_pixel = setup
+                .pixmap_formats
+                .iter()
+                .find(|f| f.depth == setup.roots[0].root_depth)
+                .map(|f| (f.bits_per_pixel / 8) as usize)
+                .unwrap_or(4);
+            let data = &reply.data;
+            let w = display.width as usize;
+            let h = display.height as usize;
+            let stride = data.len() / h.max(1);
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = y * stride + x * bytes_per_pixel;
+                    let d = (y * w + x) * 4;
+                    if s + 3 >= data.len() {
+                        continue;
+                    }
+                    let (b, g, r) = if lsb_first {
+                        (data[s], data[s + 1], data[s + 2])
+                    } else {
+                        (data[s + 2], data[s + 1], data[s])
+                    };
+                    rgba[d] = r;
+                    rgba[d + 1] = g;
+                    rgba[d + 2] = b;
+                    rgba[d + 3] = 255;
+                }
+            }
+            Ok(Frame::from_vec(display.width, display.height, rgba))
+        })
     }
 
     fn keymap_for(&self, conn: &RustConnection) -> Result<Keymap, ApiError> {
@@ -185,92 +263,73 @@ impl Backend for LinuxBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let has_display = self.conn.lock().unwrap().is_some();
+        let has_x11 = self.conn.lock().unwrap().is_some();
+        let wayland_capture = !has_x11 && self.portal_available();
         Capabilities {
-            capture: has_display,
-            input: has_display,
+            capture: has_x11 || wayland_capture,
+            input: has_x11,
             semantics: self.atspi_available(),
-            wayland: std::env::var("WAYLAND_DISPLAY").is_ok() && !has_display,
+            wayland: !has_x11 && (wayland_capture || self.is_wayland()),
         }
     }
 
     fn permissions(&self) -> Permissions {
-        let has_display = self.conn.lock().unwrap().is_some();
+        let has_x11 = self.conn.lock().unwrap().is_some();
+        let wayland_capture = !has_x11 && self.portal_available();
         Permissions {
-            screen_recording: has_display,
+            screen_recording: has_x11 || wayland_capture,
             accessibility: self.atspi_available(),
         }
     }
 
     fn displays(&self) -> Result<Vec<DisplayInfo>, ApiError> {
-        self.with_conn(|conn| {
-            let screen = &conn.setup().roots[0];
-            Ok(vec![DisplayInfo {
-                monitor_id: "x11-0".into(),
-                display_id: screen.root.to_string(),
-                width: screen.width_in_pixels as u32,
-                height: screen.height_in_pixels as u32,
+        if self.conn.lock().unwrap().is_some() {
+            return self.with_conn(|conn| {
+                let screen = &conn.setup().roots[0];
+                Ok(vec![DisplayInfo {
+                    monitor_id: "x11-0".into(),
+                    display_id: screen.root.to_string(),
+                    width: screen.width_in_pixels as u32,
+                    height: screen.height_in_pixels as u32,
+                    scale: 1.0,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    primary: true,
+                }])
+            });
+        }
+        if self.portal_available() {
+            let (width, height) = *self.wayland_dims.lock().unwrap();
+            return Ok(vec![DisplayInfo {
+                monitor_id: "wayland-0".into(),
+                display_id: "wayland".into(),
+                width,
+                height,
                 scale: 1.0,
                 origin_x: 0.0,
                 origin_y: 0.0,
                 primary: true,
-            }])
-        })
+            }]);
+        }
+        Ok(Vec::new())
     }
 
     fn capture(&self, display: &DisplayInfo, _exclude_windows: &[u64]) -> Result<Frame, ApiError> {
-        self.with_conn(|conn| {
-            let root = display
-                .display_id
-                .parse::<u32>()
-                .map_err(|_| ApiError::new(ErrorCode::NoDisplay, "invalid root window"))?;
-            let reply = conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    root,
-                    0,
-                    0,
-                    display.width as u16,
-                    display.height as u16,
-                    !0u32,
+        if self.conn.lock().unwrap().is_some() {
+            return self.x11_capture(display);
+        }
+        let shot = self
+            .with_portal(|portal| portal.screenshot())
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NoDisplay,
+                    "no X11 display and no Wayland portal available",
                 )
-                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, format!("GetImage: {e}")))?
-                .reply()
-                .map_err(|e| ApiError::new(ErrorCode::CaptureDenied, format!("GetImage: {e}")))?;
-            let setup = conn.setup();
-            let lsb_first =
-                setup.image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
-            let bytes_per_pixel = setup
-                .pixmap_formats
-                .iter()
-                .find(|f| f.depth == setup.roots[0].root_depth)
-                .map(|f| (f.bits_per_pixel / 8) as usize)
-                .unwrap_or(4);
-            let data = &reply.data;
-            let w = display.width as usize;
-            let h = display.height as usize;
-            let stride = data.len() / h.max(1);
-            let mut rgba = vec![0u8; w * h * 4];
-            for y in 0..h {
-                for x in 0..w {
-                    let s = y * stride + x * bytes_per_pixel;
-                    let d = (y * w + x) * 4;
-                    if s + 3 >= data.len() {
-                        continue;
-                    }
-                    let (b, g, r) = if lsb_first {
-                        (data[s], data[s + 1], data[s + 2])
-                    } else {
-                        (data[s + 2], data[s + 1], data[s])
-                    };
-                    rgba[d] = r;
-                    rgba[d + 1] = g;
-                    rgba[d + 2] = b;
-                    rgba[d + 3] = 255;
-                }
-            }
-            Ok(Frame::from_vec(display.width, display.height, rgba))
-        })
+            })?;
+        let (rgba, width, height) =
+            shot.map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))?;
+        *self.wayland_dims.lock().unwrap() = (width, height);
+        Ok(Frame::from_vec(width, height, rgba))
     }
 
     fn active_window_elements(&self) -> Result<Vec<RawElement>, ApiError> {

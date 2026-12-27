@@ -205,8 +205,8 @@ handshake with image content, `kill -9` recovery, `no_display`, `capture_denied`
 `--frames` modes, SIGKILL mid-recording unclean recovery, session_stop isolation, AX
 state fingerprint landing for `press`/`focus`, stream idle-stop rule, no-image observe
 under `capture_denied`, lazy BGRA frame crop/downscale/hash/encode equivalence,
-streamed-PNG compression parity, warm/cold `doctor.measured` timings, and doctor
-permission hints + measured CPU/RSS.
+streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, warm/cold
+`doctor.measured` timings, and doctor permission hints + measured CPU/RSS.
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 
@@ -255,7 +255,7 @@ the focused element; clicking into an already-focused empty field correctly repo
    or accept `hud = false` as the low-memory profile.
 2. **Linux AT-SPI runtime validation** — implemented over D-Bus and compile-checked for
    `x86_64-unknown-linux-gnu`; needs a run on a real X11 desktop with `at-spi2-core`.
-3. **Wayland ScreenCast-portal capture** — `org.freedesktop.portals.ScreenCast` + PipeWire
+3. **Wayland capture runtime validation** — `org.freedesktop.portal.Screenshot` capture is implemented (PNG decode + portal Response handling, compile-checked only); validate on a real Wayland session, and consider a ScreenCast + PipeWire stream if non-interactive captures are needed.
    → `ScreenShot2` (Wayland without X11 reports `no_display`; `act` already returns
    `input_unavailable`).
 4. **Live multi-display overlay verification** — per-screen overlay panels and
@@ -269,8 +269,10 @@ the focused element; clicking into an already-focused empty field correctly repo
   tree, `press`=`Action.DoAction`, `focus`=`Component.GrabFocus`) but has only been
   compile-checked for `x86_64-unknown-linux-gnu`; run it on a real X11 desktop with
   `at-spi2-core` to confirm behavior (it needs the `zbus` dependency, Linux-only).
-* Wayland capture via the ScreenCast portal is not implemented — a Wayland session
-  without X11 reports `no_display` (and `act` returns typed `input_unavailable`).
+* Wayland capture uses the single-shot `org.freedesktop.portal.Screenshot` portal (PNG
+  file URI) rather than a ScreenCast + PipeWire stream; each capture may show the portal
+  permission dialog, and `act` returns typed `input_unavailable` without X11. It is
+  compile-checked for `x86_64-unknown-linux-gnu` only (no Wayland session on this host).
 * Peak RSS with the menu-bar HUD enabled is ~75 MB steady (~101 MB during `doctor`'s
   cold+warm passes) at 2940×1912; `hud = false` peaks at ~47.8 MB and meets the §19 60 MB
   budget. Warm observe latency (16–27 ms) meets the ≤30 ms target; cold observe is
