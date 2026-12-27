@@ -10,6 +10,12 @@ Deterministic container harnesses for the Linux backends (no real desktop needed
     updates to `count: 1`;
   - XTest click + `type` land (`landed: true`) and the focused element reports
     `value: "hello skydrive"`;
+  - `session_stop` / `session_resume` over the daemon socket succeed (daemon stays up);
+  - recording: `record start` → `observe` (PNG) + `observe --format jpeg --roi` → `type`
+    → `record stop` writes `meta.json` (version/monitors/capabilities/skydrive_version),
+    `events.jsonl` (record_start/record_stop, typed text redacted to `text_len`) and
+    `frames/*.png` + `frames/*.jpg`; `replay <dir> --json` returns the events and a
+    frames map that points at existing files;
   - `daemon stop --final` shuts down cleanly.
 - `run_wayland.sh` — Wayland portal client: no compositor, `WAYLAND_DISPLAY` set and
   `DISPLAY` unset; runs `mock_portal.py` (a minimal `org.freedesktop.portal.Screenshot`

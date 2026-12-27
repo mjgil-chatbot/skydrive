@@ -242,8 +242,9 @@ streamed-PNG compression parity, PNG decoding + portal `file://` URI parsing, HU
 command JSON roundtrip / disabled-HUD helper-free startup, multi-display monitor selection
 for observe/ROI/overlay, strided BGRA JPEG parity with the RGBA encoder (padded and
 unpadded strides), warm/cold `doctor.measured` timings, doctor permission hints +
-measured CPU/RSS, and container runtime harnesses for Linux X11/AT-SPI (`run.sh`) and the
-Wayland portal client (`run_wayland.sh`).
+measured CPU/RSS, and container runtime harnesses: Linux X11/AT-SPI/XTest +
+`session_stop`/`session_resume` + recording/replay (`run.sh`) and the Wayland portal
+client (`run_wayland.sh`).
 
 ## Measured (macOS 27, M2, real backend, HUD on, permissions granted)
 

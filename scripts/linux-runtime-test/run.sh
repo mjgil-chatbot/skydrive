@@ -90,6 +90,71 @@ assert focused and focused.get('value') == 'hello skydrive', 'XTest typing did n
 PY
 fi
 
+echo "== session_stop / session_resume via daemon socket =="
+python3 - "$BIN" <<'PY'
+import json, socket, subprocess, sys
+B = sys.argv[1]
+st = json.loads(subprocess.run([B, "daemon", "status"], capture_output=True, text=True).stdout)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(st["daemon"]["socket"])
+def call(tool, args):
+    s.sendall((json.dumps({"tool": tool, "args": args}) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        buf += s.recv(1 << 20)
+    return json.loads(buf)
+stop = call("session_stop", {})
+resume = call("session_resume", {})
+print("session_stop:", stop.get("ok"), "session_resume:", resume)
+assert stop.get("ok") is True
+assert resume.get("ok") is True and resume.get("can_accept_actions") is True
+PY
+
+echo "== recording + replay =="
+"$BIN" record start --json > /tmp/rec-start.json
+python3 - <<'PY'
+import json
+d=json.load(open('/tmp/rec-start.json'))
+print('record start:', {k:d.get(k) for k in ('ok','id','dir')})
+assert d.get('ok') and d.get('id') and d.get('dir')
+open('/tmp/rec-dir.txt','w').write(d['dir'])
+PY
+"$BIN" observe --json --roi 10,10,200,120 >/dev/null
+"$BIN" observe --json --format jpeg --roi 10,10,120,80 >/dev/null
+"$BIN" act '{"type":{"text":"recorded-secret"}}' >/dev/null
+"$BIN" record stop --json > /tmp/rec-stop.json
+python3 - <<'PY'
+import json, os, glob
+d=json.load(open('/tmp/rec-stop.json'))
+print('record stop:', {k:d.get(k) for k in ('ok','id','dir','bytes','events','frames','dropped')})
+assert d.get('ok') and d['events'] >= 3 and d['frames'] >= 2 and d['bytes'] > 0
+rdir=d['dir']
+meta=json.load(open(os.path.join(rdir, 'meta.json')))
+for key in ('version','started_at','ended_at','monitors','capabilities','skydrive_version'):
+    assert key in meta, f'meta missing {key}: {meta}'
+assert meta.get('unclean') is not True
+lines=[json.loads(l) for l in open(os.path.join(rdir, 'events.jsonl')) if l.strip()]
+kinds=[l.get('kind') for l in lines]
+assert 'record_start' in kinds and 'record_stop' in kinds, kinds
+raw=open(os.path.join(rdir, 'events.jsonl')).read()
+assert 'recorded-secret' not in raw, 'typed text leaked into events.jsonl'
+assert 'text_len' in raw, 'redacted type detail missing'
+frames=glob.glob(os.path.join(rdir, 'frames', '*'))
+print('frames:', [os.path.basename(f) for f in frames])
+assert any(f.endswith('.png') for f in frames) and any(f.endswith('.jpg') for f in frames), frames
+assert all(os.path.getsize(f) > 0 for f in frames)
+PY
+REC_DIR=$(cat /tmp/rec-dir.txt)
+"$BIN" replay "$REC_DIR" --json > /tmp/replay.json
+python3 - <<'PY'
+import json, os
+r=json.load(open('/tmp/replay.json'))
+print('replay events:', len(r.get('events', [])), 'frames:', len(r.get('frames', {})))
+assert len(r.get('events', [])) >= 3
+fmap=r.get('frames') or {}
+assert len(fmap) >= 2 and all(os.path.isfile(p) for p in fmap.values()), fmap
+PY
+
 echo "== events =="
 "$BIN" events --jsonl | tail -3
 
