@@ -152,8 +152,8 @@ with `KeepAlive`/`Restart=always`.
   and keeps running. The helper exits when the daemon stops (stdin EOF), and the daemon
   kills it on `stop --final`. Overlay panels are created lazily on the first overlay
   command and dropped (hidden + freed) once the shapes clear, so the helper idles at
-  ~24–39 MB (AppKit status item only) and rises to ~45 MB only while an overlay is
-  visible. Panels are rebuilt when the CoreGraphics display list changes (hot-plug) and
+  ~16–24 MB steady (AppKit status item only) and rises to ~45 MB only while an overlay
+  is visible. Panels are rebuilt when the CoreGraphics display list changes (hot-plug) and
   only re-rendered when their state changes.
 * **Replay pacing.** `replay --speed N` paces the text table by recorded timestamps
   (never re-executes input).
@@ -278,29 +278,27 @@ the focused element; clicking into an already-focused empty field correctly repo
 | active stream CPU (measured while capturing) | 0.2–0.3 % |
 | RSS — daemon, HUD enabled (default) | baseline ~12–16 MB; warm PNG steady **~42–46 MB**; `doctor` peak **~52–53 MB** (meets the §19 60 MB budget); idle after stream stop ~24 MB |
 | RSS — daemon, JPEG observe | steady ~45 MB; peak ~49 MB (`--format jpeg` encodes straight from the strided BGRA pixel buffer — no packed copy; under the 60 MB budget too) |
-| RSS — HUD helper process (separate) | ~24–39 MB idle (lazy overlay panels dropped when cleared), ~45 MB while overlay shapes are visible; combined daemon+helper ~37–53 MB idle, ~66 MB during a warm PNG observe, ~97 MB worst case with an overlay visible |
+| RSS — HUD helper process (separate) | ~16–24 MB steady idle after overlay panels are released (up to ~39 MB during startup), ~45 MB while overlay shapes are visible; combined daemon+helper ~27–35 MB idle, ~66 MB during a warm PNG observe, ~97 MB worst case with an overlay visible |
 | binary size (release, stripped) | ~3.1 MB |
 
 ## Remaining work
 
-1. **Helper footprint** — the daemon now meets the §19 60 MB budget for both formats
-   (PNG peak ~52 MB, JPEG peak ~49 MB, warm observe 17–29 ms, idle CPU ~0 %) and the
-   lazy-panel HUD helper idles at ~24–39 MB (~45 MB only while overlay shapes are
-   visible). The helper's AppKit status-item baseline is the largest remaining non-daemon
-   cost — shrink further only if the combined figure (~37–53 MB idle) matters.
+All implementation tasks in `SPEC.md` are complete and verified (see the test/harness
+list above). The only open items are external to this machine:
 
-2. **Wayland end-to-end validation** — the portal client (request/Response handle, PNG
-   decode, cancel → `capture_denied`, `input_unavailable`) is runtime-verified in
-   `scripts/linux-runtime-test/run_wayland.sh` against a mock `org.freedesktop.portal.Screenshot`
-   service (the headless container's xdg-desktop-portal-wlr does not export the
-   Screenshot portal). Validate against a real Wayland session + `xdg-desktop-portal`,
-   and consider a ScreenCast + PipeWire stream (the container portal does export
-   ScreenCast) if non-interactive captures are needed.
-3. **CI activation** — `.woodpecker.yml` now runs `cargo test --release --locked` on Linux
-   and macOS plus the two container runtime harnesses (`linux-x11-runtime`,
-   `wayland-portal-runtime`, see `scripts/linux-runtime-test/README.md`); the repo has no
-   remote yet, publish/activate when desired (no public GitHub activity without explicit
-   consent).
+1. **Real Wayland session end-to-end run** — the portal client is runtime-verified against
+   a mock `org.freedesktop.portal.Screenshot` service in CI/Docker
+   (`scripts/linux-runtime-test/run_wayland.sh`); a real Wayland compositor +
+   `xdg-desktop-portal` host is needed for the interactive portal dialog (a ScreenCast +
+   PipeWire stream would be the follow-up for non-interactive captures).
+2. **CI activation** — `.woodpecker.yml` runs unit + fake-backend integration tests,
+   the X11 runtime harness (AT-SPI/XTest/recording/replay) and the Wayland portal harness
+   on Linux, plus tests on macOS; the repository has no remote yet, so activation waits
+   for a remote and explicit consent for public GitHub activity.
+3. **Optional polish** — the HUD helper's AppKit baseline (~16–24 MB steady) could be
+   reduced further only if the combined footprint (~27–35 MB idle) ever matters; the
+   daemon itself meets the §19 budgets (PNG peak ~52 MB, JPEG peak ~49 MB, warm observe
+   17–29 ms, idle CPU ~0 %).
 
 ## Known limitations (v0.1.0)
 
