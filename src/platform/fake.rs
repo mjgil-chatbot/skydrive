@@ -128,7 +128,7 @@ impl FakeBackend {
     ) -> Result<ActiveWindowOut, ApiError> {
         if selector.is_empty() {
             return Err(ApiError::bad_request(format!(
-                "{action} needs app, bundle_id, name, or pid"
+                "{action} needs app, bundle_id, name, path, or pid"
             )));
         }
         if env_flag("SKYDRIVE_FAKE_ACTIVATE_FAILS") {
@@ -141,7 +141,8 @@ impl FakeBackend {
             .bundle_id
             .clone()
             .or_else(|| selector.app.clone())
-            .or_else(|| selector.name.clone());
+            .or_else(|| selector.name.clone())
+            .or_else(|| selector.path.clone());
         let name = selector
             .name
             .clone()
@@ -150,6 +151,7 @@ impl FakeBackend {
         let window = ActiveWindowOut {
             app: bundle,
             name,
+            path: selector.path.clone(),
             pid: selector.pid.unwrap_or(4242),
             title: Some("Fake Window".into()),
             bounds: Some([0.0, 0.0, 800.0, 600.0]),
@@ -363,10 +365,7 @@ impl Backend for FakeBackend {
     fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
         match app {
             Some(wanted) => {
-                let selector = AppSelector {
-                    app: Some(wanted.to_string()),
-                    ..AppSelector::default()
-                };
+                let selector = AppSelector::from_app_string(wanted);
                 self.active_window()
                     .filter(|w| w.matches_selector(&selector))
             }
@@ -376,10 +375,7 @@ impl Backend for FakeBackend {
 
     fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
         if let Some(wanted) = app {
-            let selector = AppSelector {
-                app: Some(wanted.to_string()),
-                ..AppSelector::default()
-            };
+            let selector = AppSelector::from_app_string(wanted);
             match self.active_window() {
                 Some(window) if window.matches_selector(&selector) => {}
                 Some(window) => {

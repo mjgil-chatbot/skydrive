@@ -269,6 +269,9 @@ pub enum Action {
         bundle_id: Option<String>,
         #[serde(default)]
         name: Option<String>,
+        /// Filesystem path to the `.app` bundle (e.g. `/Applications/Terminal.app`).
+        #[serde(default)]
+        path: Option<String>,
         #[serde(default)]
         pid: Option<u32>,
     },
@@ -281,6 +284,8 @@ pub enum Action {
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
         pid: Option<u32>,
     },
     /// Sleep inside an action batch (bounded by the per-step limit).
@@ -289,7 +294,7 @@ pub enum Action {
     },
 }
 
-/// Identifies an application: bundle id (macOS), or name/app/pid.
+/// Identifies an application: bundle id (macOS), or name/app/path/pid.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSelector {
     #[serde(default)]
@@ -298,6 +303,9 @@ pub struct AppSelector {
     pub bundle_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Path of the application bundle (macOS: `/Applications/Terminal.app`).
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
 }
@@ -307,13 +315,42 @@ impl AppSelector {
         app: Option<String>,
         bundle_id: Option<String>,
         name: Option<String>,
+        path: Option<String>,
         pid: Option<u32>,
     ) -> Self {
         Self {
             app,
             bundle_id,
             name,
+            path,
             pid,
+        }
+    }
+
+    /// Classify a single app string (the request-level `app` field and
+    /// `observe --app`): a filesystem path → `path`, a dotted identifier →
+    /// `bundle_id`, anything else → `app` (name matching).
+    pub fn from_app_string(value: &str) -> Self {
+        let v = value.trim();
+        let looks_like_path = v.starts_with('/')
+            || v.starts_with('~')
+            || v.contains('/')
+            || v.to_ascii_lowercase().ends_with(".app");
+        if looks_like_path {
+            Self {
+                path: Some(v.to_string()),
+                ..Self::default()
+            }
+        } else if v.contains('.') {
+            Self {
+                bundle_id: Some(v.to_string()),
+                ..Self::default()
+            }
+        } else {
+            Self {
+                app: Some(v.to_string()),
+                ..Self::default()
+            }
         }
     }
 
@@ -323,6 +360,9 @@ impl AppSelector {
         }
         if let Some(bundle) = &self.bundle_id {
             return format!("bundle_id={bundle}");
+        }
+        if let Some(path) = &self.path {
+            return format!("path={path}");
         }
         if let Some(name) = &self.name {
             return format!("name={name}");
@@ -335,7 +375,11 @@ impl AppSelector {
 
     /// True when a selector was given at all.
     pub fn is_empty(&self) -> bool {
-        self.app.is_none() && self.bundle_id.is_none() && self.name.is_none() && self.pid.is_none()
+        self.app.is_none()
+            && self.bundle_id.is_none()
+            && self.name.is_none()
+            && self.path.is_none()
+            && self.pid.is_none()
     }
 }
 
@@ -366,17 +410,20 @@ impl Action {
                 app,
                 bundle_id,
                 name,
+                path,
                 pid,
             }
             | Action::OpenApp {
                 app,
                 bundle_id,
                 name,
+                path,
                 pid,
             } => Some(AppSelector::new(
                 app.clone(),
                 bundle_id.clone(),
                 name.clone(),
+                path.clone(),
                 *pid,
             )),
             _ => None,
@@ -566,6 +613,9 @@ pub struct ActiveWindowOut {
     /// Localized application name (`Brave Browser`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Path of the application bundle on disk (`/Applications/Terminal.app`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub pid: u32,
     /// Window title (best effort; absent for untitled windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,6 +638,7 @@ impl ActiveWindowOut {
         Self {
             app: Some(app.into()),
             name: Some(name.into()),
+            path: None,
             pid,
             title: Some(title.into()),
             bounds: Some([0.0, 0.0, 800.0, 600.0]),
@@ -605,6 +656,7 @@ impl ActiveWindowOut {
         let mut wanted: Vec<&str> = Vec::new();
         for value in [
             selector.bundle_id.as_deref(),
+            selector.path.as_deref(),
             selector.app.as_deref(),
             selector.name.as_deref(),
         ] {
@@ -615,11 +667,15 @@ impl ActiveWindowOut {
         if wanted.is_empty() {
             return false;
         }
-        let candidates: Vec<&str> = [self.app.as_deref(), self.name.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter(|v| !v.is_empty())
-            .collect();
+        let candidates: Vec<&str> = [
+            self.app.as_deref(),
+            self.name.as_deref(),
+            self.path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.is_empty())
+        .collect();
         wanted.iter().any(|want| {
             candidates.iter().any(|have| {
                 have.eq_ignore_ascii_case(want)
@@ -702,6 +758,42 @@ mod tests {
     }
 
     #[test]
+    fn app_actions_parse_path_selector() {
+        let open: Action = serde_json::from_value(
+            serde_json::json!({"open_app": {"path": "/Applications/Terminal.app"}}),
+        )
+        .unwrap();
+        let selector = open.selector().unwrap();
+        assert_eq!(selector.path.as_deref(), Some("/Applications/Terminal.app"));
+        assert_eq!(selector.describe(), "path=/Applications/Terminal.app");
+        assert!(!selector.is_empty());
+
+        let activate: Action = serde_json::from_value(
+            serde_json::json!({"activate_app": {"path": "/Applications/Terminal.app"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            activate.selector().unwrap().path.as_deref(),
+            Some("/Applications/Terminal.app")
+        );
+    }
+
+    #[test]
+    fn app_string_classification_prefers_path_then_bundle_id() {
+        let by_path = AppSelector::from_app_string("/Applications/Terminal.app");
+        assert_eq!(by_path.path.as_deref(), Some("/Applications/Terminal.app"));
+        assert!(by_path.bundle_id.is_none() && by_path.app.is_none());
+
+        let by_bundle = AppSelector::from_app_string("com.mjgil.terminal");
+        assert_eq!(by_bundle.bundle_id.as_deref(), Some("com.mjgil.terminal"));
+        assert!(by_bundle.path.is_none());
+
+        let by_name = AppSelector::from_app_string("Terminal");
+        assert_eq!(by_name.app.as_deref(), Some("Terminal"));
+        assert!(by_name.path.is_none() && by_name.bundle_id.is_none());
+    }
+
+    #[test]
     fn active_window_matches_selectors() {
         let window = ActiveWindowOut::fake(912, "com.brave.Browser", "Brave Browser", "Home / X");
         let bundle = AppSelector {
@@ -725,5 +817,14 @@ mod tests {
         };
         assert!(!window.matches_selector(&wrong));
         assert!(!window.matches_selector(&AppSelector::default()));
+
+        let mut with_path = window.clone();
+        with_path.path = Some("/Applications/Brave Browser.app".into());
+        let by_path = AppSelector {
+            path: Some("/Applications/Brave Browser.app".into()),
+            ..AppSelector::default()
+        };
+        assert!(with_path.matches_selector(&by_path));
+        assert!(!window.matches_selector(&by_path));
     }
 }

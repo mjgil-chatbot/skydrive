@@ -169,7 +169,8 @@ Rules:
 - The daemon's own HUD is always excluded from the image.
 - Element table entries have `ref`, `role`, `title`, `frame` (screenshot pixels), `enabled`, and (for text fields) `value` unless `secure`.
 - Only the **active window's** tree is enumerated by default (not the whole desktop).
-- `active_window` is the frontmost application window `{app, name, pid, title, bounds, layer, source}`.
+- `active_window` is the frontmost application window `{app, name, path, pid, title, bounds, layer, source}`
+  (`path` is the `.app` bundle on disk, e.g. `/Applications/Terminal.app` — macOS only).
   On macOS the resolver cross-checks `CGWindowListCopyWindowInfo` stacking order (`source:"cg"`),
   `AXFocusedApplication` (`"ax"`) and `NSWorkspace.frontmostApplication` (`"workspace"`); when they
   disagree `mismatch` lists the pids and `degraded` gains `semantics:frontmost-mismatch`.
@@ -177,7 +178,7 @@ Rules:
   `semantics:focus-mismatch` (only when no `app` filter is set). A successful semantics walk with no
   focused element reports `focused: null` plus `degraded: ["semantics:no-focused-element"]`.
 - `app` targets a named application: semantics walk that app's focused/main window (macOS by running
-  bundle id / localized name; X11 by WM_CLASS/_NET_WM_PID) and report it in `focused_window`; if no
+  bundle id / bundle path / localized name; X11 by WM_CLASS/_NET_WM_PID) and report it in `focused_window`; if no
   window matches, the reply is an error (`bad_request`), never a silent observation of another app.
 - Payload: clients should send `max_size` (e.g. `[1280, 800]`) and `format: "jpeg"` for full-screen
   observations; `[observe]` config can set defaults (§10).
@@ -209,8 +210,8 @@ Submit one action, or an ordered batch of actions. Never auto-confirms.
 { "type":   {"text": "string", "delay_ms": int? } }
 { "focus":   {"ref": "e12"} }
 { "press":   {"ref": "e12"} }          // accessibility "press" (preferred over click when available)
-{ "activate_app": {"bundle_id":"com.brave.Browser"} }   // or {"name":..} {"app":..} {"pid":..}
-{ "open_app":     {"name":"Brave Browser"} }             // launch if needed, then activate
+{ "activate_app": {"bundle_id":"com.brave.Browser"} }   // or {"path":..} {"name":..} {"app":..} {"pid":..}
+{ "open_app":     {"bundle_id":"com.mjgil.terminal"} }   // or {"path":"/Applications/Terminal.app"} {"name":..} {"app":..} {"pid":..}
 { "wait":         {"ms": int} }                            // sleep inside the batch (≤ 2 s)
 // pt = {"x": number, "y": number, "space": "px"|"norm"} | {"ref":"e12"}
 ```
@@ -238,10 +239,19 @@ Rules:
 - A failed step does **not** stop the batch unless the client asked `"stop_on_error": true`.
 - `activate_app` / `open_app` land when the resulting `active_window` matches the selector; they return
   the window, so the caller can verify `active_window.app` before sending app-specific keys.
-  `open_app` launches through the OS (`open -b/-a` on macOS, the executable on X11) and waits for the
-  window (≤ 5 s).
+  An application selector has `bundle_id` (preferred), `path` (the `.app` bundle on disk),
+  `name`, `app` (catch-all: path, bundle id, or name), or `pid`; a window reports `app` (bundle
+  id), `name`, and `path` (bundle path).
+  `open_app` launches **by bundle id** on macOS: a `path` is resolved through NSBundle/Info.plist
+  and a `name` through LaunchServices (`fullPathForApplication`) to a bundle id, then
+  `open -b <bundle id>` — so an app that shares a name with a system app (e.g. a custom
+  "Terminal") launches the one asked for. Without a resolvable bundle id it falls back to
+  `open <path>` / `open -a <name>`. On X11 the selector's `path`/`app`/`name` is spawned as the
+  executable. Waits for the window (≤ 5 s).
 - `app` on the request activates that application (same selector matching) before step 0, so a single
-  call can focus an app and send keys to it.
+  call can focus an app and send keys to it. A path-shaped value (`/Applications/Terminal.app`) is
+  matched as a `path`, a dotted value as a `bundle_id`, anything else by name. The same
+  classification applies to `desktop_observe {"app": ...}`.
 - `return_observation: true` waits `settle_ms` (default 120 ms) after the last step before capturing,
   so the returned observation reflects the repainted UI (avoids the pre-repaint frame observed with tab
   switches). `elapsed_ms` then includes the settle and capture.

@@ -34,14 +34,15 @@ pub fn tool_definitions() -> Vec<Tool> {
         "type": "object",
         "properties": {
             "app": {"type": "string"},
-            "bundle_id": {"type": "string"},
+            "bundle_id": {"type": "string", "description": "Preferred: selects exactly one app (e.g. com.mjgil.terminal)"},
             "name": {"type": "string"},
+            "path": {"type": "string", "description": "Application bundle path (e.g. /Applications/Terminal.app)"},
             "pid": {"type": "integer"}
         }
     });
     let action = json!({
         "type": "object",
-        "description": "One action: {move:{target}} | {click:{target,button?,count?}} | {drag:{from,to,button?}} | {scroll:{target,dx,dy}} | {key:{chord}} | {hold:{chord,duration_ms}} | {release:{chord}} | {type:{text,delay_ms?}} | {focus:{ref}} | {press:{ref}} | {activate_app:{bundle_id?,name?,app?,pid?}} | {open_app:{bundle_id?,name?,app?,pid?}} | {wait:{ms}}",
+        "description": "One action: {move:{target}} | {click:{target,button?,count?}} | {drag:{from,to,button?}} | {scroll:{target,dx,dy}} | {key:{chord}} | {hold:{chord,duration_ms}} | {release:{chord}} | {type:{text,delay_ms?}} | {focus:{ref}} | {press:{ref}} | {activate_app:{bundle_id?,path?,name?,app?,pid?}} | {open_app:{bundle_id?,path?,name?,app?,pid?}} | {wait:{ms}}",
         "properties": {
             "move": {"type": "object", "properties": {"target": point}},
             "click": {"type": "object", "properties": {"target": point, "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": {"type": "integer"}}},
@@ -68,7 +69,7 @@ pub fn tool_definitions() -> Vec<Tool> {
             "max_size": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
             "format": {"type": "string", "enum": ["png", "jpeg"]},
             "text_limit": {"type": "integer"},
-            "app": {"type": "string", "description": "Walk this application's focused/main window instead of the ambient frontmost one"}
+            "app": {"type": "string", "description": "Walk this application's focused/main window instead of the ambient frontmost one (bundle id, name, or bundle path)"}
         }
     });
     let act_schema = json!({
@@ -80,7 +81,7 @@ pub fn tool_definitions() -> Vec<Tool> {
             "return_observation": {"type": "boolean", "default": false},
             "verify": {"type": "boolean", "default": true},
             "stop_on_error": {"type": "boolean", "default": false},
-            "app": {"type": "string", "description": "Activate this application (bundle id or name) before running the steps"},
+            "app": {"type": "string", "description": "Activate this application (bundle id, name, or bundle path) before running the steps"},
             "settle_ms": {"type": "integer", "description": "Wait before the return_observation capture (default 120, max 2000)"}
         }
     });
@@ -95,12 +96,12 @@ pub fn tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
             TOOL_OBSERVE,
-            "Read the screen: fresh screenshot (image block) + accessibility element table + focused element + active_window/focused_window ({app,name,pid,title,bounds,source}; check active_window.app before app-specific keys). Never acts. Use max_size:[1280,800] and format:\"jpeg\" for small frames; app:<bundle id|name> targets a specific application.",
+            "Read the screen: fresh screenshot (image block) + accessibility element table + focused element + active_window/focused_window ({app,name,path,pid,title,bounds,source}; check active_window.app before app-specific keys). Never acts. Use max_size:[1280,800] and format:\"jpeg\" for small frames; app:<bundle id|name|path> targets a specific application.",
             schema(observe_schema),
         ),
         Tool::new(
             TOOL_ACT,
-            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element/activate_app/open_app/wait actions. Returns landed, observed_change, per-step results[].elapsed_ms, total elapsed_ms, active_window, and (with return_observation) a settle-delayed observation. app:<bundle id|name> activates that app first.",
+            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element/activate_app/open_app/wait actions. Returns landed, observed_change, per-step results[].elapsed_ms, total elapsed_ms, active_window, and (with return_observation) a settle-delayed observation. app:<bundle id|name|path> activates that app first. open_app launches by bundle id (a name or path is resolved to one first).",
             schema(act_schema),
         ),
         Tool::new(

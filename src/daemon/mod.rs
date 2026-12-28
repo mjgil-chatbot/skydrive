@@ -830,10 +830,7 @@ impl Daemon {
         let display = self.pick_display(&displays, args.monitor_id.as_deref())?;
         let batch_started = Instant::now();
         if let Some(app) = args.app.as_deref() {
-            let selector = AppSelector {
-                app: Some(app.to_string()),
-                ..AppSelector::default()
-            };
+            let selector = AppSelector::from_app_string(app);
             self.backend.activate_app(&selector)?;
         }
         let deadline = Instant::now() + BATCH_DEADLINE;
@@ -1221,9 +1218,16 @@ impl Daemon {
                 app,
                 bundle_id,
                 name,
+                path,
                 pid,
             } => {
-                let selector = AppSelector::new(app.clone(), bundle_id.clone(), name.clone(), *pid);
+                let selector = AppSelector::new(
+                    app.clone(),
+                    bundle_id.clone(),
+                    name.clone(),
+                    path.clone(),
+                    *pid,
+                );
                 target_desc = format!("activate_app {}", selector.describe());
                 record_detail = json!({"action": kind, "selector": selector.describe()});
                 let window = self.backend.activate_app(&selector)?;
@@ -1233,9 +1237,16 @@ impl Daemon {
                 app,
                 bundle_id,
                 name,
+                path,
                 pid,
             } => {
-                let selector = AppSelector::new(app.clone(), bundle_id.clone(), name.clone(), *pid);
+                let selector = AppSelector::new(
+                    app.clone(),
+                    bundle_id.clone(),
+                    name.clone(),
+                    path.clone(),
+                    *pid,
+                );
                 target_desc = format!("open_app {}", selector.describe());
                 record_detail = json!({"action": kind, "selector": selector.describe()});
                 let window = self.backend.open_app(&selector)?;

@@ -33,7 +33,7 @@ use objc2_core_graphics::{
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVImageBuffer;
-use objc2_foundation::{NSArray, NSError, NSMutableArray};
+use objc2_foundation::{NSArray, NSBundle, NSError, NSMutableArray, NSString, NSURL};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStream,
     SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
@@ -250,10 +250,7 @@ impl Backend for MacBackend {
         let system_wide = unsafe { objc2_application_services::AXUIElementCreateSystemWide() };
         let app: CFRetained<AXUIElement> = match app_filter {
             Some(filter) => {
-                let selector = AppSelector {
-                    app: Some(filter.to_string()),
-                    ..AppSelector::default()
-                };
+                let selector = AppSelector::from_app_string(filter);
                 let running = find_running_app(&selector).ok_or_else(|| {
                     ApiError::bad_request(format!("no running application matches '{filter}'"))
                 })?;
@@ -328,15 +325,13 @@ impl Backend for MacBackend {
     fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
         match app {
             Some(filter) => {
-                let selector = AppSelector {
-                    app: Some(filter.to_string()),
-                    ..AppSelector::default()
-                };
+                let selector = AppSelector::from_app_string(filter);
                 let running = find_running_app(&selector)?;
                 let pid = running.processIdentifier() as u32;
                 let mut out = ActiveWindowOut {
                     app: running.bundleIdentifier().map(|s| s.to_string()),
                     name: running.localizedName().map(|s| s.to_string()),
+                    path: running_bundle_path(&running),
                     pid,
                     title: None,
                     bounds: None,
@@ -407,37 +402,26 @@ impl Backend for MacBackend {
     fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
         if selector.is_empty() {
             return Err(ApiError::bad_request(
-                "open_app needs app, bundle_id, name, or pid",
+                "open_app needs bundle_id, path, app, name, or pid",
             ));
         }
-        let already_running = find_running_app(selector);
-        if already_running.is_none() {
-            let mut cmd = std::process::Command::new("/usr/bin/open");
-            let bundle_like = selector
-                .bundle_id
-                .clone()
-                .or_else(|| selector.app.clone().filter(|a| a.contains('.')));
-            if let Some(bundle) = bundle_like {
-                cmd.arg("-b").arg(bundle);
-            } else if let Some(name) = selector.name.clone().or_else(|| selector.app.clone()) {
-                cmd.arg("-a").arg(name);
-            } else {
-                return Err(ApiError::bad_request(
-                    "open_app needs bundle_id, app, or name",
-                ));
-            }
-            let status = cmd.status().map_err(|e| {
-                ApiError::new(ErrorCode::InputUnavailable, format!("open failed: {e}"))
-            })?;
-            if !status.success() {
-                return Err(ApiError::new(
-                    ErrorCode::InputUnavailable,
-                    format!("open exited with {:?}", status.code()),
-                ));
-            }
+        // Launch by bundle id whenever we can resolve one: `open -a <name>` is
+        // ambiguous when two apps share a name (a custom "Terminal" next to the
+        // system one), while a bundle id selects exactly one app.
+        let resolved_id = resolve_bundle_id(selector);
+        let effective = match &resolved_id {
+            Some(id) => AppSelector {
+                bundle_id: Some(id.clone()),
+                ..AppSelector::default()
+            },
+            None => selector.clone(),
+        };
+        if find_running_app(&effective).is_none() {
+            let launch = launch_target(selector, resolved_id.as_deref())?;
+            run_open(&launch)?;
             let deadline = Instant::now() + Duration::from_millis(5000);
             loop {
-                if find_running_app(selector).is_some() {
+                if find_running_app(&effective).is_some() {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -452,7 +436,7 @@ impl Backend for MacBackend {
                 std::thread::sleep(Duration::from_millis(80));
             }
         }
-        self.activate_app(selector)
+        self.activate_app(&effective)
     }
 
     fn recheck_element(&self, handle: u64) -> Option<RawElement> {
@@ -1326,6 +1310,7 @@ fn running_candidate(app: &NSRunningApplication) -> FocusCandidate {
         pid: app.processIdentifier().max(0) as u32,
         app: app.bundleIdentifier().map(|s| s.to_string()),
         name: app.localizedName().map(|s| s.to_string()),
+        path: running_bundle_path(app),
         title: None,
         bounds: None,
         layer: None,
@@ -1498,7 +1483,7 @@ fn resolve_focused_window() -> Option<ActiveWindowOut> {
 }
 
 fn enrich_from_running(out: &mut ActiveWindowOut) {
-    if out.app.is_some() && out.name.is_some() {
+    if out.app.is_some() && out.name.is_some() && out.path.is_some() {
         return;
     }
     if let Some(running) =
@@ -1510,7 +1495,33 @@ fn enrich_from_running(out: &mut ActiveWindowOut) {
         if out.name.is_none() {
             out.name = running.localizedName().map(|s| s.to_string());
         }
+        if out.path.is_none() {
+            out.path = running_bundle_path(&running);
+        }
     }
+}
+
+/// Filesystem path of a running app's `.app` bundle (`/Applications/Terminal.app`).
+fn running_bundle_path(app: &NSRunningApplication) -> Option<String> {
+    app.bundleURL()
+        .and_then(|url| url.path())
+        .map(|p| p.to_string())
+}
+
+fn selector_matches_running_exact(app: &NSRunningApplication, selector: &AppSelector) -> bool {
+    if let Some(pid) = selector.pid {
+        if app.processIdentifier() != pid as libc::pid_t {
+            return false;
+        }
+    }
+    let wanted = selector_strings(selector);
+    if wanted.is_empty() {
+        return selector.pid.is_some();
+    }
+    let candidates = running_strings(app);
+    wanted
+        .iter()
+        .any(|want| candidates.iter().any(|have| have == want))
 }
 
 fn selector_matches_running(app: &NSRunningApplication, selector: &AppSelector) -> bool {
@@ -1519,28 +1530,11 @@ fn selector_matches_running(app: &NSRunningApplication, selector: &AppSelector) 
             return false;
         }
     }
-    let mut wanted: Vec<String> = Vec::new();
-    for value in [
-        selector.bundle_id.as_deref(),
-        selector.app.as_deref(),
-        selector.name.as_deref(),
-    ] {
-        if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
-            wanted.push(v.to_ascii_lowercase());
-        }
-    }
+    let wanted = selector_strings(selector);
     if wanted.is_empty() {
         return selector.pid.is_some();
     }
-    let candidates: Vec<String> = [
-        app.bundleIdentifier().map(|s| s.to_string()),
-        app.localizedName().map(|s| s.to_string()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|v| !v.is_empty())
-    .map(|v| v.to_ascii_lowercase())
-    .collect();
+    let candidates = running_strings(app);
     wanted.iter().any(|want| {
         candidates
             .iter()
@@ -1548,17 +1542,175 @@ fn selector_matches_running(app: &NSRunningApplication, selector: &AppSelector) 
     })
 }
 
+/// Lowercased selector values: bundle id, bundle path, app, name.
+fn selector_strings(selector: &AppSelector) -> Vec<String> {
+    [
+        selector.bundle_id.as_deref(),
+        selector.path.as_deref(),
+        selector.app.as_deref(),
+        selector.name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .map(str::to_ascii_lowercase)
+    .collect()
+}
+
+/// Lowercased strings a running app can be matched against.
+fn running_strings(app: &NSRunningApplication) -> Vec<String> {
+    [
+        app.bundleIdentifier().map(|s| s.to_string()),
+        running_bundle_path(app),
+        app.localizedName().map(|s| s.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .map(|v| v.to_ascii_lowercase())
+    .collect()
+}
+
 fn find_running_app(selector: &AppSelector) -> Option<Retained<NSRunningApplication>> {
     if let Some(pid) = selector.pid {
         return NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t);
     }
     let workspace = NSWorkspace::sharedWorkspace();
+    let mut fuzzy: Option<Retained<NSRunningApplication>> = None;
     for app in workspace.runningApplications().iter() {
-        if selector_matches_running(&app, selector) {
+        // Exact matches win over substring matches so a name like "Terminal"
+        // does not pick a look-alike app before the exact one.
+        if selector_matches_running_exact(&app, selector) {
             return Some(app);
         }
+        if fuzzy.is_none() && selector_matches_running(&app, selector) {
+            fuzzy = Some(app);
+        }
     }
-    None
+    fuzzy
+}
+
+/// Bundle identifier for an application bundle at `path` (via NSBundle/Info.plist).
+fn bundle_id_for_path(path: &str) -> Option<String> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    NSBundle::bundleWithURL(&url)?
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+}
+
+/// Resolve a selector to a bundle id: `bundle_id` as given, a `path` read from
+/// the bundle, or a `name`/`app` looked up through LaunchServices.
+fn resolve_bundle_id(selector: &AppSelector) -> Option<String> {
+    if let Some(bundle) = selector
+        .bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        return Some(bundle.to_string());
+    }
+    if let Some(path) = selector
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if let Some(id) = bundle_id_for_path(path) {
+            return Some(id);
+        }
+    }
+    // `app` may itself be a path, a bundle id, or a name.
+    if let Some(app) = selector
+        .app
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        let classified = AppSelector::from_app_string(app);
+        if let Some(path) = classified.path.as_deref() {
+            if let Some(id) = bundle_id_for_path(path) {
+                return Some(id);
+            }
+        }
+        if let Some(bundle) = classified.bundle_id.as_deref() {
+            return Some(bundle.to_string());
+        }
+    }
+    let name = selector
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .or_else(|| selector.app.as_deref().map(str::trim))
+        .filter(|n| !n.is_empty())?;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let path = workspace.fullPathForApplication(&NSString::from_str(name))?;
+    bundle_id_for_path(&path.to_string())
+}
+
+/// How `open_app` asks LaunchServices to launch the app.
+enum LaunchTarget {
+    BundleId(String),
+    Path(String),
+    Name(String),
+}
+
+fn launch_target(
+    selector: &AppSelector,
+    resolved_id: Option<&str>,
+) -> Result<LaunchTarget, ApiError> {
+    if let Some(id) = resolved_id {
+        return Ok(LaunchTarget::BundleId(id.to_string()));
+    }
+    if let Some(path) = selector.path.clone().filter(|p| !p.trim().is_empty()) {
+        return Ok(LaunchTarget::Path(path));
+    }
+    if let Some(app) = selector.app.clone().filter(|a| !a.trim().is_empty()) {
+        let classified = AppSelector::from_app_string(&app);
+        if classified.path.is_some() {
+            return Ok(LaunchTarget::Path(app));
+        }
+        if let Some(bundle) = classified.bundle_id {
+            return Ok(LaunchTarget::BundleId(bundle));
+        }
+    }
+    if let Some(name) = selector.name.clone().filter(|n| !n.trim().is_empty()) {
+        return Ok(LaunchTarget::Name(name));
+    }
+    if let Some(app) = selector.app.clone().filter(|a| !a.trim().is_empty()) {
+        return Ok(LaunchTarget::Name(app));
+    }
+    Err(ApiError::bad_request(
+        "open_app needs bundle_id, path, app, name, or pid",
+    ))
+}
+
+/// Run `/usr/bin/open` for the launch target; falls back to name/path when
+/// LaunchServices has no record of the bundle id.
+fn run_open(target: &LaunchTarget) -> Result<(), ApiError> {
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    match target {
+        LaunchTarget::BundleId(id) => {
+            cmd.arg("-b").arg(id);
+        }
+        LaunchTarget::Path(path) => {
+            cmd.arg(path);
+        }
+        LaunchTarget::Name(name) => {
+            cmd.arg("-a").arg(name);
+        }
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| ApiError::new(ErrorCode::InputUnavailable, format!("open failed: {e}")))?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::InputUnavailable,
+        format!("open exited with {:?}", status.code()),
+    ))
 }
 
 // ----------------------------------------------------------------- AX helpers

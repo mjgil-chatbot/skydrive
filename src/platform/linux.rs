@@ -197,7 +197,7 @@ impl LinuxBackend {
     fn activate_app_x11(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
         if selector.is_empty() {
             return Err(ApiError::bad_request(
-                "activate_app needs app, bundle_id, name, or pid",
+                "activate_app needs app, bundle_id, name, path, or pid",
             ));
         }
         self.with_conn(|conn| {
@@ -330,6 +330,10 @@ fn x11_window_info(conn: &RustConnection, window: u32, root: u32) -> Option<Acti
     Some(ActiveWindowOut {
         app: app.clone(),
         name: app,
+        path: (pid > 0)
+            .then(|| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
+            .flatten()
+            .map(|p| p.to_string_lossy().to_string()),
         pid,
         title,
         bounds: Some([x, y, geo.width as f64, geo.height as f64]),
@@ -537,10 +541,7 @@ impl Backend for LinuxBackend {
 
     fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
         if let Some(wanted) = app {
-            let selector = AppSelector {
-                app: Some(wanted.to_string()),
-                ..AppSelector::default()
-            };
+            let selector = AppSelector::from_app_string(wanted);
             match self.active_window() {
                 Some(window) if window.matches_selector(&selector) => {}
                 Some(window) => {
@@ -568,18 +569,19 @@ impl Backend for LinuxBackend {
     fn open_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
         if selector.is_empty() {
             return Err(ApiError::bad_request(
-                "open_app needs app, bundle_id, name, or pid",
+                "open_app needs app, bundle_id, name, path, or pid",
             ));
         }
         if let Ok(existing) = self.activate_app(selector) {
             return Ok(existing);
         }
         let program = selector
-            .app
+            .path
             .clone()
+            .or_else(|| selector.app.clone())
             .or_else(|| selector.name.clone())
             .or_else(|| selector.bundle_id.clone())
-            .ok_or_else(|| ApiError::bad_request("open_app needs app, bundle_id, or name"))?;
+            .ok_or_else(|| ApiError::bad_request("open_app needs app, bundle_id, name, or path"))?;
         std::process::Command::new(&program)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

@@ -17,6 +17,8 @@ pub struct FocusCandidate {
     pub pid: u32,
     pub app: Option<String>,
     pub name: Option<String>,
+    /// Bundle path on disk (`/Applications/Terminal.app`).
+    pub path: Option<String>,
     pub title: Option<String>,
     pub bounds: Option<[f64; 4]>,
     pub layer: Option<i64>,
@@ -89,6 +91,7 @@ pub fn resolve_focus(inputs: &FocusInputs) -> Option<ActiveWindowOut> {
     // Fill gaps from the other candidates, never overriding what the winner reported.
     let mut app = picked.app.clone();
     let mut name = picked.name.clone();
+    let mut path = picked.path.clone();
     let mut title = picked.title.clone();
     let mut bounds = picked.bounds.clone();
     let mut layer = picked.layer;
@@ -109,6 +112,9 @@ pub fn resolve_focus(inputs: &FocusInputs) -> Option<ActiveWindowOut> {
         if name.is_none() {
             name = other.name.clone();
         }
+        if path.is_none() {
+            path = other.path.clone();
+        }
         if title.is_none() {
             title = other.title.clone();
         }
@@ -123,6 +129,7 @@ pub fn resolve_focus(inputs: &FocusInputs) -> Option<ActiveWindowOut> {
     Some(ActiveWindowOut {
         app,
         name,
+        path,
         pid: picked.pid,
         title,
         bounds,
@@ -141,6 +148,7 @@ mod tests {
             pid,
             app: Some(format!("app.{pid}")),
             name: Some(format!("App {pid}")),
+            path: None,
             title: Some(title.into()),
             bounds: Some([0.0, 0.0, 100.0 * pid as f64, 50.0]),
             layer: Some(0),

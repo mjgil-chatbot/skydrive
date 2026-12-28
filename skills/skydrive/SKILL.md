@@ -58,15 +58,23 @@ call `session_status` first; if the socket is stale the next tool call auto-star
 
 * **Never assume the ambient frontmost app is the one you want.** If
   `active_window.app` is not the target:
-  * `desktop_act {"activate_app": {"bundle_id": "com.brave.Browser"}}` (or `"name":
-    "Brave Browser"`, `"app"`, `"pid"`) — brings a running app forward and returns the new
-    `active_window` (or a typed `timeout` if it did not become frontmost).
-  * `desktop_act {"open_app": {"name": "Brave Browser"}}` — launches it if needed, waits up
-    to 5 s for its window, activates it, returns `active_window`.
+  * `desktop_act {"activate_app": {"bundle_id": "com.brave.Browser"}}` (or `"path":
+    "/Applications/Terminal.app"`, `"name"`, `"app"`, `"pid"`) — brings a running app forward
+    and returns the new `active_window` (or a typed `timeout` if it did not become frontmost).
+    **Prefer `bundle_id`** — two apps can share a name (e.g. a custom `Terminal` next to
+    `/System/Applications/Utilities/Terminal.app`); `active_window` reports `app` (bundle id),
+    `name` and `path` (the `.app` on disk) so you can pick the right one.
+  * `desktop_act {"open_app": {"bundle_id": "com.mjgil.terminal"}}` (or `"path":
+    "/Applications/Terminal.app"`, `"name"`) — launches it if needed, waits up to 5 s for its
+    window, activates it, returns `active_window`. `open_app` launches **by bundle id**: a
+    `path` (NSBundle/Info.plist) or `name` (LaunchServices) is resolved to a bundle id and
+    opened with `open -b`; only if none resolves does it fall back to `open <path>`/`open -a`.
   * `desktop_observe {"app": "com.brave.Browser"}` (CLI: `skydrive observe --json --app
-    com.brave.Browser`) — walks that app's focused/main window even without ambient focus;
+    com.brave.Browser`; a path-shaped value like `/Applications/Terminal.app` is matched as a
+    path) — walks that app's focused/main window even without ambient focus;
     if no window matches it returns `bad_request` (it never silently shows another app).
-  * `desktop_act {"app": "Brave Browser", "update": [...]}` — activates the app before step 0.
+  * `desktop_act {"app": "com.brave.Browser", "update": [...]}` — activates the app before
+    step 0 (a path-shaped `app` value is treated as `path`).
 * **Do not grep skydrive source to debug focus.** Read `active_window`,
   `focused_window`, and `degraded` in the reply; use `activate_app`/`open_app`/`app`.
 * `activate_app`/`open_app` land when the resulting `active_window` matches the selector;

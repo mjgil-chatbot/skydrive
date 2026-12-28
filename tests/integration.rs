@@ -1499,6 +1499,62 @@ fn act_activate_app_reports_landed_elapsed_and_updates_active_window() {
 }
 
 #[test]
+fn open_app_by_path_selects_and_reports_bundle_path() {
+    let h = Harness::new();
+    h.start_daemon();
+    let opened = h.run_json(&[
+        "act",
+        &json!({"open_app": {"path": "/Applications/Terminal.app"}}).to_string(),
+    ]);
+    assert_eq!(opened["ok"], json!(true));
+    assert_eq!(opened["landed"], json!(true));
+    assert_eq!(
+        opened["active_window"]["path"],
+        json!("/Applications/Terminal.app")
+    );
+    assert_eq!(opened["results"][0]["landed"], json!(true));
+
+    // observe --app recognizes a path-shaped value as a bundle path
+    let obs = h.run_json(&["observe", "--json", "--app", "/Applications/Terminal.app"]);
+    assert_eq!(obs["ok"], json!(true));
+    assert_eq!(
+        obs["active_window"]["path"],
+        json!("/Applications/Terminal.app")
+    );
+    assert_eq!(
+        obs["focused_window"]["path"],
+        json!("/Applications/Terminal.app")
+    );
+
+    // a different path is not a match
+    let miss = h.run_json(&[
+        "observe",
+        "--json",
+        "--app",
+        "/System/Applications/Utilities/Terminal.app",
+    ]);
+    assert_eq!(miss["ok"], json!(false));
+    assert_eq!(miss["error"]["code"], json!("bad_request"));
+}
+
+#[test]
+fn act_activate_app_by_path_lands() {
+    let h = Harness::new();
+    h.start_daemon();
+    let out = h.run_json(&[
+        "act",
+        &json!({"activate_app": {"path": "/System/Applications/Utilities/Terminal.app"}})
+            .to_string(),
+    ]);
+    assert_eq!(out["ok"], json!(true));
+    assert_eq!(out["landed"], json!(true));
+    assert_eq!(
+        out["active_window"]["path"],
+        json!("/System/Applications/Utilities/Terminal.app")
+    );
+}
+
+#[test]
 fn act_activate_app_failure_is_reported_per_step() {
     let h = Harness::new();
     let h = h.with_env("SKYDRIVE_FAKE_ACTIVATE_FAILS", "1");
