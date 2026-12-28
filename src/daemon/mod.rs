@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::api::*;
 use crate::config::Config;
 use crate::coords::{
-    MAX_STEPS, global_points_to_px, hash_bytes, px_to_global_points, resolve_coord, validate_roi,
+    MAX_STEPS, global_points_to_px, px_to_global_points, resolve_coord, validate_roi,
 };
 use crate::daemon::hud::Hud;
 use crate::keys::{Chord, parse_chord};
@@ -831,7 +831,12 @@ impl Daemon {
         let batch_started = Instant::now();
         if let Some(app) = args.app.as_deref() {
             let selector = AppSelector::from_app_string(app);
+            let t = Instant::now();
             self.backend.activate_app(&selector)?;
+            crate::log::info(format!(
+                "act: activate {:.1} ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            ));
         }
         self.backend.begin_action_frame_mark();
         let deadline = Instant::now() + BATCH_DEADLINE;
@@ -877,6 +882,12 @@ impl Daemon {
             }
             let step_start = Instant::now();
             let outcome = self.exec_step(action, &display, args.verify);
+            crate::log::info(format!(
+                "act: step {} {} {:.1} ms",
+                index,
+                action.kind(),
+                step_start.elapsed().as_secs_f64() * 1000.0
+            ));
             let elapsed_ms = step_start.elapsed().as_millis() as u64;
             let outcome = match outcome {
                 Ok(_) if step_start.elapsed() > STEP_BOUND => Err(ApiError::new(
@@ -1030,8 +1041,7 @@ impl Daemon {
             Vec::new()
         };
         let frame = self.backend.capture(display, &excludes).ok()?;
-        let crop = frame.crop(roi).ok()?;
-        Some(hash_bytes(crop.rgba_slice()?))
+        frame.hash_roi(roi)
     }
 
     fn exec_step(
@@ -1043,17 +1053,28 @@ impl Daemon {
         macro_rules! verified {
             ($roi:expr, $body:expr) => {{
                 let roi: Roi = $roi;
+                let t0 = Instant::now();
                 let before = if verify {
                     self.capture_hash(display, &roi)
                 } else {
                     None
                 };
+                let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let t1 = Instant::now();
                 $body?;
-                if verify {
+                let body_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let result = if verify {
                     self.await_landed(display, &roi, before)
                 } else {
                     Ok(None)
-                }
+                };
+                crate::log::info(format!(
+                    "act: verify before={:.1} body={:.1} after={:.1} ms",
+                    before_ms,
+                    body_ms,
+                    t1.elapsed().as_secs_f64() * 1000.0 - body_ms
+                ));
+                result
             }};
         }
 
@@ -1370,10 +1391,11 @@ impl Daemon {
         };
         let start = Instant::now();
         loop {
-            std::thread::sleep(VERIFY_POLL);
             if self.control.is_cancelled() {
                 return Ok(None);
             }
+            // The capture itself waits briefly for a post-action stream frame,
+            // so check before sleeping rather than paying an extra poll delay.
             if let Some(after) = self.capture_hash(display, roi) {
                 if after != before_hash {
                     return Ok(Some(true));
@@ -1382,6 +1404,7 @@ impl Daemon {
             if start.elapsed() >= VERIFY_WINDOW {
                 return Ok(Some(false));
             }
+            std::thread::sleep(VERIFY_POLL);
         }
     }
 

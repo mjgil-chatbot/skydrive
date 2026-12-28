@@ -138,14 +138,83 @@ pub fn fit_size(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     )
 }
 
-/// FNV-1a hash over a byte buffer (cheap change detector for the verifier).
-pub fn hash_bytes(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in data {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// A cheap streaming change detector for the verifier.
+///
+/// Processes eight bytes per multiply (instead of one) and can be fed a frame
+/// row by row, so hashing a region of a BGRA pixel buffer never has to copy
+/// out the whole frame as RGBA first.
+#[derive(Clone)]
+pub struct ChunkHasher {
+    hash: u64,
+    buffer: [u8; 8],
+    buffered: usize,
+}
+
+impl Default for ChunkHasher {
+    fn default() -> Self {
+        Self::new()
     }
-    hash
+}
+
+impl ChunkHasher {
+    pub fn new() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+            buffer: [0u8; 8],
+            buffered: 0,
+        }
+    }
+
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.hash ^= word;
+        self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    #[inline]
+    fn mix_byte(&mut self, byte: u8) {
+        self.hash ^= byte as u64;
+        self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    pub fn write(&mut self, mut bytes: &[u8]) {
+        if self.buffered > 0 {
+            let take = (8 - self.buffered).min(bytes.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&bytes[..take]);
+            self.buffered += take;
+            bytes = &bytes[take..];
+            if self.buffered == 8 {
+                let word = u64::from_le_bytes(self.buffer);
+                self.mix_word(word);
+                self.buffered = 0;
+            }
+        }
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+            self.mix_word(word);
+        }
+        let remaining = chunks.remainder();
+        if !remaining.is_empty() {
+            self.buffer[..remaining.len()].copy_from_slice(remaining);
+            self.buffered = remaining.len();
+        }
+    }
+
+    pub fn finish(mut self) -> u64 {
+        for index in 0..self.buffered {
+            let byte = self.buffer[index];
+            self.mix_byte(byte);
+        }
+        self.hash
+    }
+}
+
+/// Hash over a byte buffer (cheap change detector for the verifier).
+pub fn hash_bytes(data: &[u8]) -> u64 {
+    let mut hasher = ChunkHasher::new();
+    hasher.write(data);
+    hasher.finish()
 }
 
 /// Fraction of bytes that differ between two equally sized buffers (0..=1).
@@ -283,6 +352,16 @@ mod tests {
         // no upscale
         let (_, w2, h2) = downscale_rgba(&buf, 100, 50, 500, 500);
         assert_eq!((w2, h2), (100, 50));
+    }
+
+    #[test]
+    fn the_streaming_hash_matches_a_single_write() {
+        let data: Vec<u8> = (0..137u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut hasher = ChunkHasher::new();
+        for chunk in data.chunks(7) {
+            hasher.write(chunk);
+        }
+        assert_eq!(hasher.finish(), hash_bytes(&data));
     }
 
     #[test]

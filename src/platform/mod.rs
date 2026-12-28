@@ -245,10 +245,46 @@ impl Frame {
         }
     }
 
-    /// Hash of an ROI's RGBA bytes (used by the post-action verifier).
+    /// Hash of an ROI's RGBA-equivalent bytes (used by the post-action verifier).
+    ///
+    /// Reads only the ROI rows and streams them through the hasher; a
+    /// BGRA-backed frame converts one row into a small reusable buffer instead
+    /// of materialising the whole cropped frame as RGBA.
     pub fn hash_roi(&self, roi: &crate::api::Roi) -> Option<u64> {
-        let cropped = self.crop(roi).ok()?;
-        Some(crate::coords::hash_bytes(cropped.rgba_slice()?))
+        let r = crate::coords::validate_roi(roi, self.width, self.height).ok()?;
+        let row_len = self.width as usize * 4;
+        let out_len = r.width as usize * 4;
+        let mut hasher = crate::coords::ChunkHasher::new();
+        match &self.pixels {
+            FramePixels::Rgba(buf) => {
+                for row in 0..r.height as usize {
+                    let sy = r.y as usize + row;
+                    let start = sy * row_len + r.x as usize * 4;
+                    hasher.write(&buf[start..start + out_len]);
+                }
+                Some(hasher.finish())
+            }
+            FramePixels::Bgra(source) => {
+                let mut row = vec![0u8; out_len];
+                let mut failed = false;
+                let result = source.with_bgra(&mut |data, row_bytes| {
+                    if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
+                        failed = true;
+                        return;
+                    }
+                    for row_index in 0..r.height as usize {
+                        let sy = r.y as usize + row_index;
+                        let start = sy * row_bytes + r.x as usize * 4;
+                        bgra_row_to_rgba(&data[start..start + out_len], &mut row);
+                        hasher.write(&row);
+                    }
+                });
+                if failed || result.is_err() {
+                    return None;
+                }
+                Some(hasher.finish())
+            }
+        }
     }
 }
 

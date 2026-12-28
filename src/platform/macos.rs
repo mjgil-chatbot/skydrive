@@ -58,12 +58,36 @@ impl std::ops::Deref for SendAx {
     }
 }
 
+/// Retained ScreenCaptureKit objects are immutable; the daemon's single-writer
+/// lock serialises use, so moving them between threads is sound.
+struct SendFilter(Retained<SCContentFilter>);
+unsafe impl Send for SendFilter {}
+unsafe impl Sync for SendFilter {}
+
+struct SendConfig(Retained<SCStreamConfiguration>);
+unsafe impl Send for SendConfig {}
+unsafe impl Sync for SendConfig {}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FilterKey {
+    display_id: String,
+    exclude_self: bool,
+    exclude_apps: Vec<String>,
+}
+
+struct FilterCache {
+    key: FilterKey,
+    filter: SendFilter,
+    config: SendConfig,
+}
+
 pub struct MacBackend {
     registry: Mutex<HashMap<u64, SendAx>>,
     exclude_self: bool,
     exclude_apps: Vec<String>,
     streaming: bool,
     stream: Mutex<Option<StreamSession>>,
+    filter_cache: Mutex<Option<FilterCache>>,
     action_start_seq: AtomicU64,
 }
 
@@ -75,6 +99,7 @@ impl MacBackend {
             exclude_apps: Vec::new(),
             streaming: true,
             stream: Mutex::new(None),
+            filter_cache: Mutex::new(None),
             action_start_seq: AtomicU64::new(0),
         }
     }
@@ -82,12 +107,46 @@ impl MacBackend {
     fn hide_self_window(&self) -> bool {
         self.exclude_self
     }
+
+    /// The display filter and one-shot screenshot configuration, cached across
+    /// captures. Querying `SCShareableContent` costs ~70-90 ms per call, which
+    /// dominated every screenshot before this cache.
+    fn cold_filter_config(
+        &self,
+        display: &DisplayInfo,
+    ) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), String> {
+        let key = FilterKey {
+            display_id: display.display_id.clone(),
+            exclude_self: self.exclude_self,
+            exclude_apps: self.exclude_apps.clone(),
+        };
+        if let Ok(guard) = self.filter_cache.lock() {
+            if let Some(cache) = guard.as_ref() {
+                if cache.key == key {
+                    return Ok((cache.filter.0.clone(), cache.config.0.clone()));
+                }
+            }
+        }
+        let (filter, config) =
+            shareable_filter_config(display, self.hide_self_window(), &self.exclude_apps, None)?;
+        if let Ok(mut guard) = self.filter_cache.lock() {
+            *guard = Some(FilterCache {
+                key,
+                filter: SendFilter(filter.clone()),
+                config: SendConfig(config.clone()),
+            });
+        }
+        Ok((filter, config))
+    }
 }
 
 impl Backend for MacBackend {
     fn configure(&mut self, cfg: &Config) {
         self.exclude_self = cfg.capture.exclude_self;
         self.exclude_apps = cfg.capture.exclude_apps.clone();
+        if let Ok(mut guard) = self.filter_cache.lock() {
+            *guard = None;
+        }
         if self.streaming && !cfg.capture.streaming {
             if let Ok(mut guard) = self.stream.lock() {
                 let stale = guard.take();
@@ -158,19 +217,24 @@ impl Backend for MacBackend {
                 "Screen Recording is not granted to skydrive",
             ));
         }
+        let capture_started = Instant::now();
         // Warm path: a running SCStream already produced a frame (no round-trip, no
         // shareable-content query, no per-call ScreenCaptureKit allocations).
         if self.streaming {
             if let Some(frame) = self.try_stream_frame(display) {
+                crate::log::info(format!(
+                    "capture: warm {:.1} ms",
+                    capture_started.elapsed().as_secs_f64() * 1000.0
+                ));
                 return Ok(frame);
             }
         }
 
-        // Cold path: one-shot screenshot from a fresh filter/config (also seeds the
-        // stream for the next calls so a burst of observes/acts uses the warm path).
-        let (filter, config) =
-            shareable_filter_config(display, self.hide_self_window(), &self.exclude_apps, None)
-                .map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))?;
+        // Cold path: one-shot screenshot from the cached filter/config (also seeds
+        // the stream for the next calls so a burst of observes/acts uses the warm path).
+        let (filter, config) = self
+            .cold_filter_config(display)
+            .map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))?;
 
         // Start the stream first so its pipeline warms while the one-shot screenshot
         // is taken; subsequent captures within the idle window use the warm path.
@@ -227,7 +291,13 @@ impl Backend for MacBackend {
             );
         }
         match rx_shot.recv_timeout(Duration::from_secs(5)) {
-            Ok(result) => result.map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg)),
+            Ok(result) => {
+                crate::log::info(format!(
+                    "capture: cold {:.1} ms",
+                    capture_started.elapsed().as_secs_f64() * 1000.0
+                ));
+                result.map_err(|msg| ApiError::new(ErrorCode::CaptureDenied, msg))
+            }
             Err(_) => Err(ApiError::new(
                 ErrorCode::CaptureDenied,
                 "screenshot timed out",
@@ -714,7 +784,7 @@ impl MacBackend {
 }
 
 /// Stream frames are produced at this interval while a capture burst is active.
-const STREAM_FRAME_INTERVAL_MS: u64 = 100;
+const STREAM_FRAME_INTERVAL_MS: u64 = 50;
 /// Stop the stream this long after the last capture so idle CPU returns to ~0.
 const STREAM_IDLE_TIMEOUT_MS: u64 = 6_000;
 /// How long a warm capture waits for a frame before falling back to a cold shot.
@@ -999,6 +1069,7 @@ impl MacBackend {
                     )
                 })
             };
+            let has_latest = candidate.is_some();
             if let Some((buffer, frame_seq)) = candidate {
                 if required == 0 || frame_seq >= required {
                     match PixelBufferFrame::new(buffer.0) {
@@ -1015,7 +1086,13 @@ impl MacBackend {
                 // screenshot instead of returning a stale pre-action frame.
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            // ScreenCaptureKit only delivers frames when the display changes. If
+            // the stream has never produced a frame and we are not warming up,
+            // waiting cannot help; take the cold screenshot immediately.
+            if !has_latest && required != 0 {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
