@@ -343,6 +343,9 @@ pub trait Backend: Send {
             ),
         ))
     }
+    /// Record the stream frame sequence at the start of an action so the next
+    /// observation can accept a frame delivered while the action was executing.
+    fn begin_action_frame_mark(&self) {}
     /// Drop any cached warm-capture frame because the screen changed (input action).
     /// The next capture waits for a fresh stream frame or falls back to a screenshot.
     fn invalidate_frame_cache(&self) {}

@@ -64,6 +64,7 @@ pub struct MacBackend {
     exclude_apps: Vec<String>,
     streaming: bool,
     stream: Mutex<Option<StreamSession>>,
+    action_start_seq: AtomicU64,
 }
 
 impl MacBackend {
@@ -74,6 +75,7 @@ impl MacBackend {
             exclude_apps: Vec::new(),
             streaming: true,
             stream: Mutex::new(None),
+            action_start_seq: AtomicU64::new(0),
         }
     }
 
@@ -314,10 +316,30 @@ impl Backend for MacBackend {
         resolve_focused_window()
     }
 
+    fn begin_action_frame_mark(&self) {
+        let seq = self
+            .stream
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|session| session.shared.seq.load(Ordering::SeqCst))
+            })
+            .unwrap_or(0);
+        self.action_start_seq.store(seq, Ordering::SeqCst);
+    }
+
     fn invalidate_frame_cache(&self) {
         if let Ok(guard) = self.stream.lock() {
             if let Some(session) = guard.as_ref() {
-                *session.shared.latest.lock().unwrap() = None;
+                // Accept a frame delivered while the action was executing; only an
+                // older frame must wait briefly for a repaint (or fall back unchanged).
+                let next = self
+                    .action_start_seq
+                    .load(Ordering::SeqCst)
+                    .saturating_add(1);
+                session.shared.fresh_after_seq.store(next, Ordering::SeqCst);
             }
         }
     }
@@ -374,8 +396,31 @@ impl Backend for MacBackend {
                 return Ok(window);
             }
         }
-        let _ =
-            running.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        // `/usr/bin/open` performs the WindowServer activation that makes key
+        // events actually route to the app on current macOS, and returns as soon
+        // as LaunchServices accepts it instead of waiting on AppKit polling.
+        let mut activated = false;
+        if let Some(bundle_id) = running.bundleIdentifier() {
+            activated = std::process::Command::new("/usr/bin/open")
+                .arg("-b")
+                .arg(bundle_id.to_string())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+        }
+        if !activated {
+            if let Some(path) = running_bundle_path(&running) {
+                activated = std::process::Command::new("/usr/bin/open")
+                    .arg(path)
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+            }
+        }
+        if !activated {
+            let _ = running
+                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
         let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             if let Some(window) = resolve_focused_window() {
@@ -395,7 +440,7 @@ impl Backend for MacBackend {
                     ),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 
@@ -433,7 +478,7 @@ impl Backend for MacBackend {
                         ),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
         self.activate_app(&effective)
@@ -673,7 +718,7 @@ const STREAM_FRAME_INTERVAL_MS: u64 = 100;
 /// Stop the stream this long after the last capture so idle CPU returns to ~0.
 const STREAM_IDLE_TIMEOUT_MS: u64 = 6_000;
 /// How long a warm capture waits for a frame before falling back to a cold shot.
-const STREAM_FRAME_WAIT: Duration = Duration::from_millis(400);
+const STREAM_FRAME_WAIT: Duration = Duration::from_millis(15);
 
 /// SCStream is an ObjC object; the daemon's single-writer lock serialises access, so
 /// moving the retained handle between the worker, watchdog and delegate threads is sound.
@@ -754,13 +799,17 @@ impl BgraSource for PixelBufferFrame {
 
 struct StreamShared {
     display_id: String,
-    latest: Mutex<Option<SendImageBuffer>>,
+    /// Newest stream pixel buffer and its monotonic frame sequence number.
+    latest: Mutex<Option<(SendImageBuffer, u64)>>,
     last_used_ms: AtomicU64,
     generation: AtomicU64,
     active: AtomicBool,
     seq: AtomicU64,
+    /// After an action, a cached frame older than this sequence is only a fallback.
+    fresh_after_seq: AtomicU64,
     stream: Mutex<Option<SendStream>>,
     output: Mutex<Option<Retained<StreamOutput>>>,
+    sample_queue: Mutex<Option<dispatch2::DispatchRetained<dispatch2::DispatchQueue>>>,
 }
 
 static NEXT_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -821,8 +870,8 @@ define_class!(
             let Some(image_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
                 return;
             };
-            *shared.latest.lock().unwrap() = Some(SendImageBuffer(image_buffer));
-            shared.seq.fetch_add(1, Ordering::SeqCst);
+            let frame_seq = shared.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            *shared.latest.lock().unwrap() = Some((SendImageBuffer(image_buffer), frame_seq));
         }
     }
 );
@@ -935,28 +984,35 @@ impl MacBackend {
             session.shared.clone()
         };
         shared.last_used_ms.store(now_ms(), Ordering::SeqCst);
+        let required = shared.fresh_after_seq.load(Ordering::SeqCst);
         let deadline = Instant::now() + STREAM_FRAME_WAIT;
         loop {
-            // Keep the newest pixel buffer in the slot: ScreenCaptureKit only delivers
-            // new frames when the display content changes, so an unchanged screen must
-            // keep returning the last frame instead of waiting for a frame that never
-            // comes. Retain a reference so the lock can be released during conversion.
-            let buffer = {
+            // Prefer a frame captured after the last action; if the screen has not
+            // changed, fall back to the retained latest frame after a bounded wait
+            // instead of paying a long timeout plus a cold screenshot.
+            let candidate = {
                 let guard = shared.latest.lock().unwrap();
-                guard
-                    .as_ref()
-                    .map(|b| SendImageBuffer(unsafe { CFRetained::retain(NonNull::from(&*b.0)) }))
+                guard.as_ref().map(|(frame, seq)| {
+                    (
+                        SendImageBuffer(unsafe { CFRetained::retain(NonNull::from(&*frame.0)) }),
+                        *seq,
+                    )
+                })
             };
-            if let Some(buffer) = buffer {
-                match PixelBufferFrame::new(buffer.0) {
-                    Ok(pixel_frame) => return Some(Arc::new(pixel_frame).into_frame()),
-                    Err(err) => {
-                        crate::log::warn(format!("stream frame unusable: {err}"));
-                        return None;
+            if let Some((buffer, frame_seq)) = candidate {
+                if required == 0 || frame_seq >= required {
+                    match PixelBufferFrame::new(buffer.0) {
+                        Ok(pixel_frame) => return Some(Arc::new(pixel_frame).into_frame()),
+                        Err(err) => {
+                            crate::log::warn(format!("stream frame unusable: {err}"));
+                            return None;
+                        }
                     }
                 }
             }
             if Instant::now() >= deadline {
+                // No post-action frame arrived quickly; fall back to a fresh cold
+                // screenshot instead of returning a stale pre-action frame.
                 return None;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -992,8 +1048,10 @@ impl MacBackend {
             generation: AtomicU64::new(generation),
             active: AtomicBool::new(true),
             seq: AtomicU64::new(0),
+            fresh_after_seq: AtomicU64::new(0),
             stream: Mutex::new(None),
             output: Mutex::new(None),
+            sample_queue: Mutex::new(None),
         });
         let output = StreamOutput::new(shared.clone());
         let queue = dispatch2::DispatchQueue::new("com.rustchatbot.skydrive.capture", None);
@@ -1011,6 +1069,8 @@ impl MacBackend {
         }
         *shared.stream.lock().unwrap() = Some(SendStream(stream.clone()));
         *shared.output.lock().unwrap() = Some(output);
+        // Retain the sample-handler queue for the stream lifetime so callbacks keep arriving.
+        *shared.sample_queue.lock().unwrap() = Some(queue);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let start_block = RcBlock::new(move |error: *mut NSError| {
@@ -1089,6 +1149,7 @@ fn stop_stream(shared: &Arc<StreamShared>) {
         let _ = rx.recv_timeout(Duration::from_millis(800));
     }
     *shared.output.lock().unwrap() = None;
+    *shared.sample_queue.lock().unwrap() = None;
     shared.latest.lock().unwrap().take();
 }
 

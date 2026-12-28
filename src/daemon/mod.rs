@@ -32,7 +32,7 @@ const BATCH_DEADLINE: Duration = Duration::from_secs(25);
 const STEP_BOUND: Duration = Duration::from_secs(2);
 const HOLD_MAX_MS: u64 = 2000;
 const VERIFY_WINDOW: Duration = Duration::from_millis(300);
-const VERIFY_POLL: Duration = Duration::from_millis(30);
+const VERIFY_POLL: Duration = Duration::from_millis(15);
 /// Default wait between the last action and the `return_observation` capture.
 const OBSERVE_SETTLE_MS: u64 = 120;
 const SETTLE_MAX_MS: u64 = 2000;
@@ -833,6 +833,7 @@ impl Daemon {
             let selector = AppSelector::from_app_string(app);
             self.backend.activate_app(&selector)?;
         }
+        self.backend.begin_action_frame_mark();
         let deadline = Instant::now() + BATCH_DEADLINE;
         let mut results: Vec<StepResult> = Vec::new();
         let mut stop = false;
