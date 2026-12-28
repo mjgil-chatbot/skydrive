@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "0BSD"
 description = "Minimal desktop eyes & hands daemon for rust-chatbot (0BSD)"
+repository = "https://github.com/mjgil-chatbot/skydrive"
 publish = false
 
 [lib]

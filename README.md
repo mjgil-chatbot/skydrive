@@ -1,5 +1,10 @@
 # skydrive
 
+[![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
+[![CI](https://github.com/mjgil-chatbot/skydrive/actions/workflows/ci.yml/badge.svg)](https://github.com/mjgil-chatbot/skydrive/actions/workflows/ci.yml)
+
+Repository: <https://github.com/mjgil-chatbot/skydrive>
+
 Minimal desktop **eyes & hands** for [rust-chatbot](https://github.com/mjgil-chatbot/rust-chatbot): a persistent
 single-writer daemon plus a thin stdio MCP bridge. It reads the screen and injects
 mouse/keyboard input on macOS and Linux (X11). No LLM, no speech, no audio, no network
