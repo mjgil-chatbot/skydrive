@@ -41,7 +41,7 @@ docker run --rm -v "$PWD":/src -v /tmp/skydrive-linux-target:/build -w /src \
   dbus-run-session -- bash /src/scripts/linux-runtime-test/run_wayland.sh
 ```
 
-CI (`.woodpecker.yml`) runs the same scripts after `cargo build --release --locked`.
+CI (`.github/workflows/ci.yml`) runs the same scripts after `cargo build --release --locked`.
 A real Wayland compositor + xdg-desktop-portal session is still needed for the live
 portal dialog flow; xdg-desktop-portal 1.16 + xdg-desktop-portal-wlr in the headless test
 image did not export the Screenshot portal, hence the mock service.

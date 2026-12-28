@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - name: Cache dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Run tests (debug)
+        run: |
+          cargo test --locked --all-targets
+          cargo test --locked --doc
+
+      - name: Run tests (release)
+        run: |
+          cargo test --locked --release --all-targets
+          cargo test --locked --release --doc
+
+  build:
+    name: Build release binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - name: Cache dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --locked --release --all-targets
+
+      - name: Smoke test the CLI
+        run: |
+          ./target/release/skydrive --version
+          SKYDRIVE_HOME="$(mktemp -d)" SKYDRIVE_BACKEND=fake ./target/release/skydrive self-check --json
+          ./target/release/skydrive mcp --print-config
+
+  linux-x11-runtime:
+    name: Linux X11 runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - name: Cache dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xvfb x11-utils dbus at-spi2-core python3 python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Run X11 runtime harness
+        run: dbus-run-session -- bash scripts/linux-runtime-test/run.sh
+
+  wayland-portal-runtime:
+    name: Wayland portal runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - name: Cache dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            dbus python3 python3-dbus python3-gi
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Run Wayland portal harness
+        run: dbus-run-session -- bash scripts/linux-runtime-test/run_wayland.sh
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - name: Cache dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Run tests (release)
+        run: |
+          cargo test --release --locked --all-targets
+          cargo test --release --locked --doc

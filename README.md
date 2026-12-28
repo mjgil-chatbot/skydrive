@@ -224,7 +224,7 @@ with `KeepAlive`/`Restart=always`.
 | Linux X11 | `GetImage` on the root window | XTest (mouse, keyboard, scroll) | AT-SPI2 over D-Bus (focused window tree with names/labels/values, `press`=`Action.DoAction`, `focus`=`Component.GrabFocus`) — runtime-verified in a container (`scripts/linux-runtime-test`: Xvfb + GTK3 fixture: press, XTest type, focused value) |
 | Linux Wayland (no X11) | — | — | `no_display` |
 | Test / CI | `SKYDRIVE_BACKEND=fake` deterministic backend | recorded to `SKYDRIVE_FAKE_LOG` | fixture JSON |
-| CI (`.woodpecker.yml`) | `test-linux` (`cargo test --release --locked`), `linux-x11-runtime` (Xvfb + AT-SPI2 + GTK fixture), `wayland-portal-runtime` (mock portal), `test-macos` | — | — |
+| CI (`.github/workflows/ci.yml`) | `fmt`, `test-linux` (debug + release), `build` (release + CLI smoke), `linux-x11-runtime` (Xvfb + AT-SPI2 + GTK fixture), `wayland-portal-runtime` (mock portal), `test-macos` | — | — |
 
 Permissions: grant **Screen Recording** and **Accessibility** to the `skydrive` binary
 itself (the daemon), not to the terminal.
@@ -263,8 +263,12 @@ max_bytes = 512_000_000
 ## Tests
 
 ```sh
-cargo test --release     # 47 unit + 68 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
+cargo test --release     # 49 unit + 70 integration tests (fake backend; the macOS-only HUD helper footprint test skips without a window server)
+cargo fmt --all -- --check
 ```
+
+GitHub Actions runs the tests on Linux in debug and release, the X11 and Wayland runtime
+harnesses, a release-binary smoke test, formatting, and the release test suite on macOS.
 
 The integration suite spawns the real binary with an isolated `SKYDRIVE_HOME` and the
 fake backend: daemon lifecycle, observe/act batches, JPEG/PNG observation, ref drift,
@@ -336,10 +340,10 @@ items require a non-macOS host or an external decision:
    (`scripts/linux-runtime-test/run_wayland.sh`); a real Wayland compositor +
    `xdg-desktop-portal` host is needed for the interactive portal dialog (a ScreenCast +
    PipeWire stream would be the follow-up for non-interactive captures).
-2. **CI activation** — `.woodpecker.yml` runs unit + fake-backend integration tests,
-   the X11 runtime harness (AT-SPI/XTest/recording/replay) and the Wayland portal harness
-   on Linux, plus tests on macOS; the repository has no remote yet, so activation waits
-   for a remote and explicit consent for public GitHub activity.
+2. **CI activation** — `.github/workflows/ci.yml` runs formatting, unit + fake-backend
+   integration tests in debug and release, a release-binary CLI smoke test, the X11
+   runtime harness (AT-SPI/XTest/recording/replay) and the Wayland portal harness on
+   Linux, plus the test suite on macOS.
 
 ## Known limitations (v0.1.0)
 
