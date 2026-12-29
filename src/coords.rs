@@ -201,6 +201,35 @@ impl ChunkHasher {
         }
     }
 
+    /// Feed a BGRA pixel row (width*4 bytes) as if it were the RGBA-equivalent
+    /// bytes. Swizzles two pixels per 8-byte word so the result matches
+    /// `write` on a converted RGBA row without building an intermediate row.
+    ///
+    /// A row whose length is not a multiple of 8 cannot be swizzled word-wise
+    /// across the row boundary (the caller's rows are streamed back to back),
+    /// so those rows go through a scratch RGBA row instead.
+    pub fn write_bgra_as_rgba(&mut self, bytes: &[u8]) {
+        debug_assert_eq!(bytes.len() % 4, 0);
+        if bytes.len() % 8 != 0 {
+            let mut row = vec![0u8; bytes.len()];
+            for (px, out) in bytes.chunks_exact(4).zip(row.chunks_exact_mut(4)) {
+                out[0] = px[2];
+                out[1] = px[1];
+                out[2] = px[0];
+                out[3] = px[3];
+            }
+            self.write(&row);
+            return;
+        }
+        for chunk in bytes.chunks_exact(8) {
+            let word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+            let swizzled = (word & 0xff00_ff00_ff00_ff00)
+                | ((word & 0x00ff_0000_00ff_0000) >> 16)
+                | ((word & 0x0000_00ff_0000_00ff) << 16);
+            self.mix_word(swizzled);
+        }
+    }
+
     pub fn finish(mut self) -> u64 {
         for index in 0..self.buffered {
             let byte = self.buffer[index];
@@ -362,6 +391,26 @@ mod tests {
             hasher.write(chunk);
         }
         assert_eq!(hasher.finish(), hash_bytes(&data));
+    }
+
+    #[test]
+    fn bgra_rows_hash_like_their_rgba_equivalent() {
+        // Rows that are multiples of 8 bytes (even pixel counts) take the
+        // word-swizzle path; a trailing odd pixel goes through the scratch row.
+        for width in [2u32, 3, 4, 5, 7] {
+            let mut bgra = Vec::new();
+            let mut rgba = Vec::new();
+            for i in 0..width {
+                let (b, g, r, a) = (i as u8, (i + 40) as u8, (i + 80) as u8, 255u8);
+                bgra.extend_from_slice(&[b, g, r, a]);
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            let mut expect = ChunkHasher::new();
+            expect.write(&rgba);
+            let mut got = ChunkHasher::new();
+            got.write_bgra_as_rgba(&bgra);
+            assert_eq!(got.finish(), expect.finish(), "width {width}");
+        }
     }
 
     #[test]

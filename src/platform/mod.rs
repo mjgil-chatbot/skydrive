@@ -265,7 +265,6 @@ impl Frame {
                 Some(hasher.finish())
             }
             FramePixels::Bgra(source) => {
-                let mut row = vec![0u8; out_len];
                 let mut failed = false;
                 let result = source.with_bgra(&mut |data, row_bytes| {
                     if row_bytes < row_len || data.len() < row_bytes * self.height as usize {
@@ -275,8 +274,7 @@ impl Frame {
                     for row_index in 0..r.height as usize {
                         let sy = r.y as usize + row_index;
                         let start = sy * row_bytes + r.x as usize * 4;
-                        bgra_row_to_rgba(&data[start..start + out_len], &mut row);
-                        hasher.write(&row);
+                        hasher.write_bgra_as_rgba(&data[start..start + out_len]);
                     }
                 });
                 if failed || result.is_err() {

@@ -247,8 +247,10 @@ impl Backend for MacBackend {
             stream_config.setPixelFormat(PIXEL_FORMAT_BGRA);
             stream_config
                 .setMinimumFrameInterval(CMTime::new(STREAM_FRAME_INTERVAL_MS as i64, 1000));
-            // Keep ScreenCaptureKit's frame queue shallow to limit its buffer pool.
-            stream_config.setQueueDepth(1);
+            // Depth 1 starves the stream: after its first frame ScreenCaptureKit
+            // stops delivering until the queue drains, so a static screen never
+            // produces a new frame and every capture falls back to a cold shot.
+            stream_config.setQueueDepth(5);
         }
         if self.streaming {
             let stream_start = Instant::now();
@@ -784,11 +786,11 @@ impl MacBackend {
 }
 
 /// Stream frames are produced at this interval while a capture burst is active.
-const STREAM_FRAME_INTERVAL_MS: u64 = 50;
+const STREAM_FRAME_INTERVAL_MS: u64 = 16;
 /// Stop the stream this long after the last capture so idle CPU returns to ~0.
 const STREAM_IDLE_TIMEOUT_MS: u64 = 6_000;
 /// How long a warm capture waits for a frame before falling back to a cold shot.
-const STREAM_FRAME_WAIT: Duration = Duration::from_millis(15);
+const STREAM_FRAME_WAIT: Duration = Duration::from_millis(50);
 
 /// SCStream is an ObjC object; the daemon's single-writer lock serialises access, so
 /// moving the retained handle between the worker, watchdog and delegate threads is sound.
