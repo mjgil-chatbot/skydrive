@@ -1712,11 +1712,19 @@ fn running_strings(app: &NSRunningApplication) -> Vec<String> {
 
 fn find_running_app(selector: &AppSelector) -> Option<Retained<NSRunningApplication>> {
     if let Some(pid) = selector.pid {
-        return NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t);
+        return NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t)
+            .filter(|app| !app.isTerminated());
     }
     let workspace = NSWorkspace::sharedWorkspace();
     let mut fuzzy: Option<Retained<NSRunningApplication>> = None;
     for app in workspace.runningApplications().iter() {
+        // NSWorkspace can list an app briefly (or longer, if its NSRunningApplication
+        // object outlives the process) while it is terminating. Matching the stale
+        // pid made activate_app report a timeout even though the freshly launched
+        // instance was already frontmost.
+        if app.isTerminated() {
+            continue;
+        }
         // Exact matches win over substring matches so a name like "Terminal"
         // does not pick a look-alike app before the exact one.
         if selector_matches_running_exact(&app, selector) {
