@@ -92,6 +92,12 @@ enum Commands {
         /// OCR recognition level: accurate (default) or fast
         #[arg(long)]
         ocr_level: Option<String>,
+        /// Image delivery mode: always (default) or changed (skip unchanged frames)
+        #[arg(long)]
+        image: Option<String>,
+        /// With --app: crop the image to the selected window's bounds
+        #[arg(long)]
+        crop_to_window: bool,
     },
     /// One-shot action: JSON action object or {"action":...}/{"update":[...]}
     Act {
@@ -277,6 +283,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             window_id,
             ocr,
             ocr_level,
+            image,
+            crop_to_window,
         } => {
             let mut args = ObserveArgs {
                 monitor_id: monitor,
@@ -288,6 +296,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 window_id,
                 ocr,
                 ocr_level,
+                image,
+                crop_to_window,
                 ..ObserveArgs::default()
             };
             if let Some(raw) = roi {

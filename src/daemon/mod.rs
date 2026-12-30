@@ -87,6 +87,9 @@ pub struct Daemon {
     pub started_instant: Instant,
     pub held: Vec<HeldChord>,
     pub stored_elements: HashMap<String, StoredElement>,
+    /// Last delivered frame hash per (monitor, crop, size, format) view key,
+    /// used by the change-gated image mode.
+    pub last_image_hashes: HashMap<String, u64>,
     /// Window selected by the last app/window-targeted observe or act. While
     /// set, pointer/keyboard input is refused with `window_mismatch` if the
     /// frontmost window at the target is a different window of the app.
@@ -122,6 +125,7 @@ impl Daemon {
             started_instant: Instant::now(),
             held: Vec::new(),
             stored_elements: HashMap::new(),
+            last_image_hashes: HashMap::new(),
             window_guard: None,
             observation_counter: 0,
             recorder,
@@ -528,6 +532,70 @@ impl Daemon {
     fn observe(&mut self, args: &ObserveArgs) -> Result<Value, ApiError> {
         let displays = self.all_displays()?;
         let display = self.pick_display(&displays, args.monitor_id.as_deref())?;
+        let selector: Option<AppSelector> = match args.app.as_deref() {
+            Some(app) => Some(
+                AppSelector::from_app_string(app)
+                    .with_window(args.window_title.clone(), args.window_id),
+            ),
+            None => {
+                if args.window_title.is_some() || args.window_id.is_some() {
+                    return Err(ApiError::bad_request(
+                        "window_title/window_id require app",
+                    ));
+                }
+                None
+            }
+        };
+        let image_mode = match args.image.as_deref() {
+            None | Some("always") => "always",
+            Some("changed") => "changed",
+            Some(other) => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported image mode '{other}' (expected always or changed)"
+                )));
+            }
+        };
+        if args.crop_to_window && selector.is_none() {
+            return Err(ApiError::bad_request("crop_to_window requires app"));
+        }
+        if args.crop_to_window && args.roi.is_some() {
+            return Err(ApiError::bad_request(
+                "crop_to_window cannot be combined with roi",
+            ));
+        }
+        let window_roi: Option<Roi> = if args.crop_to_window {
+            let selected = self
+                .backend
+                .focused_window_for(selector.as_ref())
+                .ok_or_else(|| {
+                    ApiError::bad_request("crop_to_window: no window matches the selector")
+                })?;
+            let bounds = selected.bounds.ok_or_else(|| {
+                ApiError::bad_request("crop_to_window: the selected window has no bounds")
+            })?;
+            let (x0, y0) = global_points_to_px(bounds[0], bounds[1], &display.out());
+            let x1 = x0 + bounds[2] * display.scale;
+            let y1 = y0 + bounds[3] * display.scale;
+            let cx0 = x0.round().max(0.0);
+            let cy0 = y0.round().max(0.0);
+            let cx1 = x1.round().min(display.width as f64);
+            let cy1 = y1.round().min(display.height as f64);
+            let width = (cx1 - cx0).max(0.0);
+            let height = (cy1 - cy0).max(0.0);
+            if width < 8.0 || height < 8.0 {
+                return Err(ApiError::bad_request(
+                    "crop_to_window: the selected window has no visible area",
+                ));
+            }
+            Some(Roi {
+                x: cx0 as i64,
+                y: cy0 as i64,
+                width: width as u32,
+                height: height as u32,
+            })
+        } else {
+            None
+        };
         let excludes = if self.cfg.capture.exclude_self {
             self.backend.hud_windows()
         } else {
@@ -546,7 +614,8 @@ impl Daemon {
             .as_ref()
             .map(|_| capture_started.elapsed().as_millis() as u64);
 
-        let (source_frame, roi_origin) = match (args.roi, frame) {
+        let effective_roi = window_roi.or(args.roi);
+        let (source_frame, roi_origin) = match (effective_roi, frame) {
             (Some(roi), Some(frame)) => {
                 let r = validate_roi(&roi, frame.width, frame.height)?;
                 (Some(frame.crop(&r)?), Some([r.x, r.y]))
@@ -603,21 +672,6 @@ impl Daemon {
         let mut elements: Vec<ElementOut> = Vec::new();
         let mut focused: Option<FocusedOut> = None;
         let mut stored: HashMap<String, StoredElement> = HashMap::new();
-
-        let selector: Option<AppSelector> = match args.app.as_deref() {
-            Some(app) => Some(
-                AppSelector::from_app_string(app)
-                    .with_window(args.window_title.clone(), args.window_id),
-            ),
-            None => {
-                if args.window_title.is_some() || args.window_id.is_some() {
-                    return Err(ApiError::bad_request(
-                        "window_title/window_id require app",
-                    ));
-                }
-                None
-            }
-        };
 
         let semantics_started = Instant::now();
         let semantics_requested = args.include_semantics && self.backend.capabilities().semantics;
@@ -715,22 +769,45 @@ impl Daemon {
                 )));
             }
         };
+        let frame_hash: Option<u64> = source_frame.as_ref().and_then(|source| {
+            source.hash_roi(&Roi {
+                x: 0,
+                y: 0,
+                width: source.width,
+                height: source.height,
+            })
+        });
         let encode_started = Instant::now();
         let mut image_bytes: Option<Vec<u8>> = None;
+        let mut image_unchanged = false;
         if args.include_image {
-            let source = source_frame.as_ref().ok_or_else(|| {
-                ApiError::new(ErrorCode::CaptureDenied, "capture produced no image data")
-            })?;
-            let bytes = if let Some((rgba, w, h)) = &downscaled {
-                if format_name == "jpeg" {
-                    crate::png_util::encode_jpeg(rgba, *w, *h)?
-                } else {
-                    encode_png(rgba, *w, *h)?
-                }
+            let gate_key = format!(
+                "{}|{:?}|{:?}|{}|{:?}",
+                display.monitor_id, roi_origin, source_dims, format_name, effective_max_size
+            );
+            let unchanged = image_mode == "changed"
+                && frame_hash.is_some()
+                && self.last_image_hashes.get(&gate_key) == frame_hash.as_ref();
+            if unchanged {
+                image_unchanged = true;
             } else {
-                crate::image_encode::encode_frame(source, format_name)?
-            };
-            image_bytes = Some(bytes);
+                let source = source_frame.as_ref().ok_or_else(|| {
+                    ApiError::new(ErrorCode::CaptureDenied, "capture produced no image data")
+                })?;
+                let bytes = if let Some((rgba, w, h)) = &downscaled {
+                    if format_name == "jpeg" {
+                        crate::png_util::encode_jpeg(rgba, *w, *h)?
+                    } else {
+                        encode_png(rgba, *w, *h)?
+                    }
+                } else {
+                    crate::image_encode::encode_frame(source, format_name)?
+                };
+                if let Some(hash) = frame_hash {
+                    self.last_image_hashes.insert(gate_key, hash);
+                }
+                image_bytes = Some(bytes);
+            }
         }
         let encode_ms = if args.include_image {
             Some(encode_started.elapsed().as_millis() as u64)
@@ -818,6 +895,12 @@ impl Daemon {
         }
         if let Some(ocr) = &ocr_out {
             out.insert("ocr".into(), serde_json::to_value(ocr).unwrap());
+        }
+        if let Some(hash) = frame_hash {
+            out.insert("frame_hash".into(), json!(format!("{hash:016x}")));
+        }
+        if args.include_image && image_mode == "changed" {
+            out.insert("image_unchanged".into(), json!(image_unchanged));
         }
         out.insert(
             "timings_ms".into(),

@@ -75,7 +75,9 @@ pub fn tool_definitions() -> Vec<Tool> {
             "window_title": {"type": "string", "description": "With app: select one window by case-insensitive title substring (use when the app has several windows). Reply lists windows and focused_window.window_id."},
             "window_id": {"type": "integer", "description": "With app: select one window by platform window id from an earlier reply"},
             "ocr": {"type": "boolean", "description": "Run native on-device OCR (macOS Vision) on the captured frame and return recognized lines in ocr.lines ({text,confidence,bbox})"},
-            "ocr_level": {"type": "string", "enum": ["accurate", "fast"], "description": "OCR recognition level (default accurate; fast is the ~60-100 ms path)"}
+            "ocr_level": {"type": "string", "enum": ["accurate", "fast"], "description": "OCR recognition level (default accurate; fast is the ~60-100 ms path)"},
+            "image": {"type": "string", "enum": ["always", "changed"], "description": "Image delivery mode: always (default) or changed (omit image_b64 and set image_unchanged:true when the view is identical to the previous observation); frame_hash is always returned when a frame was captured"},
+            "crop_to_window": {"type": "boolean", "description": "With app: crop the returned image to the selected window's bounds (reported in image.roi_origin); cannot be combined with roi"}
         }
     });
     let act_schema = json!({

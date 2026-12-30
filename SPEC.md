@@ -152,7 +152,9 @@ Read the screen. Never acts.
   "window_title": "string?",         // with app: select one window (case-insensitive title substring)
   "window_id": u64?,                 // with app: select one window by platform window id
   "ocr": false,                      // run native on-device OCR (macOS Vision) on the captured frame
-  "ocr_level": "accurate" | "fast"   // recognition level (default accurate; fast is the ~60-100 ms path)
+  "ocr_level": "accurate" | "fast",  // recognition level (default accurate; fast is the ~60-100 ms path)
+  "image": "always" | "changed",     // changed: omit an identical image (image_unchanged: true)
+  "crop_to_window": false            // with app: crop the image to the selected window (not with roi)
 }
 // reply (content: one image + one JSON text block)
 {
@@ -167,6 +169,8 @@ Read the screen. Never acts.
           "lines": [ {"text":"Search", "confidence":0.98, "bbox":[0.10,0.05,0.20,0.04]}, ... ]},  // when ocr: true
   "elements": [ {"ref":"e12","role":"AXButton","title":"Search","frame":[x,y,w,h],"enabled":true}, ... ],
   "focused": {"ref":"e4","role":"AXTextField","value":"", "secure": false},
+  "frame_hash": "8f3a1c02d9b4e771",  // content hash of the captured (cropped) frame
+  "image_unchanged": true,           // image:"changed" only: identical to the previous view, no image bytes
   "timings_ms": {"capture_ms": 12, "semantics_ms": 7, "encode_ms": 3},  // performed phases only
   "captured_at": "rfc3339",
   "degraded": ["capture:accessibility-not-granted"]
@@ -214,6 +218,15 @@ Rules:
   5 s for the first request after it starts), so a wedged system service cannot hang the daemon;
   if `fast` itself times out the reply is a `timeout` error. On non-macOS the reply is
   `input_unavailable`.
+- **Change-gated image.** `image: "changed"` compares the captured frame's `frame_hash` with the
+  previous observation of the same view (monitor, crop, size, format). When identical, the reply
+  omits `image_b64`/`image_mime` (encoding is skipped, `bytes: 0`) and sets `image_unchanged: true`;
+  the metadata (`image`), `elements`, OCR and timings are still returned. The default `"always"`
+  sends the image every time (unchanged behaviour); `include_image: false` skips capture entirely.
+- **Window-scoped image.** `crop_to_window: true` (requires `app`; cannot be combined with `roi`)
+  crops the returned frame to the selected window's bounds, clipped to the monitor, and reports the
+  crop offset in `image.roi_origin`. Element frames and coordinate targets remain in monitor
+  screenshot pixels as before.
 - `timings_ms` reports wall-clock milliseconds for the phases that ran: `capture_ms` (backend
   capture), `semantics_ms` (accessibility walk), `encode_ms` (image encoding), and `ocr_ms` (the
   OCR call, when `ocr: true`). Omitted phases did not run.

@@ -1595,6 +1595,99 @@ fn observe_active_window_fixture_is_reported_verbatim() {
 }
 
 #[test]
+fn observe_change_gate_omits_unchanged_image() {
+    let h = Harness::new();
+    h.start_daemon();
+    let first = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert_eq!(first["ok"], json!(true));
+    assert!(first["bytes"].as_u64().unwrap() > 0, "first: {first}");
+    assert_eq!(first["image_unchanged"], json!(false));
+    let hash1 = first["frame_hash"].as_str().unwrap().to_string();
+    assert_eq!(hash1.len(), 16, "frame_hash: {hash1}");
+    assert_eq!(first["image"]["width"], json!(800));
+
+    // Same screen again: image bytes are omitted, elements are still returned.
+    let second = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert_eq!(second["ok"], json!(true));
+    assert_eq!(second["bytes"], json!(0));
+    assert_eq!(second["image_unchanged"], json!(true));
+    assert_eq!(second["frame_hash"], json!(hash1));
+    assert_eq!(second["image"]["width"], json!(800));
+    assert!(!second["elements"].as_array().unwrap().is_empty());
+
+    // A dispatched action changes the fake frame, so the next observation sends it.
+    let click = h.run_json(&["act", r#"{"click":{"target":{"ref":"e2"}},"verify":false}"#]);
+    assert_eq!(click["results"][0]["error"], Value::Null);
+    let third = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert_eq!(third["ok"], json!(true));
+    assert!(third["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(third["image_unchanged"], json!(false));
+    assert_ne!(third["frame_hash"], json!(hash1));
+}
+
+#[test]
+fn observe_image_modes_keep_default_compatible() {
+    let h = Harness::new();
+    h.start_daemon();
+    // Default and "always" send the image every time.
+    for args in [vec!["observe", "--json"], vec!["observe", "--json", "--image", "always"]] {
+        let a = h.run_json(&args);
+        let b = h.run_json(&args);
+        assert!(a["bytes"].as_u64().unwrap() > 0, "first: {a}");
+        assert!(b["bytes"].as_u64().unwrap() > 0, "second: {b}");
+        assert!(a.get("image_unchanged").is_none(), "not gated: {a}");
+    }
+    // include_image=false wins and skips capture/hash.
+    let no = h.run_json(&["observe", "--json", "--no-image", "--image", "changed"]);
+    assert_eq!(no["ok"], json!(true));
+    assert_eq!(no["bytes"], json!(0));
+    assert!(no.get("frame_hash").is_none());
+    let bogus = h.run_json(&["observe", "--json", "--image", "bogus"]);
+    assert_eq!(bogus["ok"], json!(false));
+    assert_eq!(bogus["error"]["code"], json!("bad_request"));
+}
+
+#[test]
+fn observe_crop_to_window_returns_window_crop() {
+    let h = Harness::new();
+    let private = json!({
+        "app": "com.brave.Browser", "name": "Brave Browser", "pid": 912,
+        "title": "GitHub - Brave (Private)", "bounds": [100.0, 50.0, 400.0, 300.0],
+        "layer": 0, "window_id": 11, "source": "cg"
+    });
+    let h = h.with_env("SKYDRIVE_FAKE_WINDOWS", &json!([private]).to_string());
+    h.start_daemon();
+
+    let cropped = h.run_json(&[
+        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+        "--crop-to-window",
+    ]);
+    assert_eq!(cropped["ok"], json!(true), "reply: {cropped}");
+    assert_eq!(cropped["image"]["width"], json!(400));
+    assert_eq!(cropped["image"]["height"], json!(300));
+    assert_eq!(cropped["image"]["roi_origin"], json!([100, 50]));
+    assert!(cropped["bytes"].as_u64().unwrap() > 0);
+    assert!(!cropped["elements"].as_array().unwrap().is_empty());
+
+    let full = h.run_json(&[
+        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+    ]);
+    assert_eq!(full["image"]["width"], json!(800));
+    assert_eq!(full["image"]["height"], json!(600));
+
+    let no_app = h.run_json(&["observe", "--json", "--crop-to-window"]);
+    assert_eq!(no_app["ok"], json!(false));
+    assert_eq!(no_app["error"]["code"], json!("bad_request"));
+
+    let both = h.run_json(&[
+        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+        "--crop-to-window", "--roi", "0,0,100,100",
+    ]);
+    assert_eq!(both["ok"], json!(false));
+    assert_eq!(both["error"]["code"], json!("bad_request"));
+}
+
+#[test]
 fn observe_app_filter_targets_named_app_after_open() {
     let h = Harness::new();
     h.start_daemon();

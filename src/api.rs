@@ -535,6 +535,15 @@ pub struct ObserveArgs {
     /// OCR recognition level: `accurate` (default) or `fast`.
     #[serde(default)]
     pub ocr_level: Option<String>,
+    /// Image delivery mode: `always` (default) or `changed` (omit `image_b64`
+    /// and report `image_unchanged: true` when the frame is identical to the
+    /// previous observation of the same view).
+    #[serde(default)]
+    pub image: Option<String>,
+    /// With `app`: crop the returned image to the selected window's bounds
+    /// (reported in `image.roi_origin`). Cannot be combined with `roi`.
+    #[serde(default)]
+    pub crop_to_window: bool,
 }
 
 impl Default for ObserveArgs {
@@ -552,6 +561,8 @@ impl Default for ObserveArgs {
             window_id: None,
             ocr: false,
             ocr_level: None,
+            image: None,
+            crop_to_window: false,
         }
     }
 }
