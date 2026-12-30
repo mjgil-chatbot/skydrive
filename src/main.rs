@@ -77,6 +77,12 @@ enum Commands {
         /// Walk this application's focused/main window (bundle id or name)
         #[arg(long)]
         app: Option<String>,
+        /// With --app: select a specific window by title substring (case-insensitive)
+        #[arg(long)]
+        window_title: Option<String>,
+        /// With --app: select a specific window by platform window id
+        #[arg(long)]
+        window_id: Option<u64>,
     },
     /// One-shot action: JSON action object or {"action":...}/{"update":[...]}
     Act {
@@ -255,6 +261,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             max_size,
             format,
             app,
+            window_title,
+            window_id,
         } => {
             let mut args = ObserveArgs {
                 monitor_id: monitor,
@@ -262,6 +270,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 include_semantics: !no_semantics,
                 format,
                 app,
+                window_title,
+                window_id,
                 ..ObserveArgs::default()
             };
             if let Some(raw) = roi {

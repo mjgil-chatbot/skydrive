@@ -117,6 +117,62 @@ impl FakeBackend {
             .and_then(|raw| serde_json::from_str::<ActiveWindowOut>(&raw).ok())
     }
 
+    /// `SKYDRIVE_FAKE_WINDOWS` (JSON array, front-to-back) models an app with
+    /// several windows; the first entry is frontmost until an activation
+    /// overrides it.
+    fn fixture_windows() -> Vec<ActiveWindowOut> {
+        std::env::var("SKYDRIVE_FAKE_WINDOWS")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<ActiveWindowOut>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Active override (frontmost after `activate_app`), then fixture windows,
+    /// deduplicated by window identity, falling back to the single default window.
+    fn candidate_windows(&self) -> Vec<ActiveWindowOut> {
+        let mut out: Vec<ActiveWindowOut> = Vec::new();
+        let push = |out: &mut Vec<ActiveWindowOut>, w: ActiveWindowOut| {
+            if let Some(id) = w.window_id {
+                if out
+                    .iter()
+                    .any(|have| have.window_id == Some(id) && have.pid == w.pid && have.title == w.title)
+                {
+                    return;
+                }
+            }
+            out.push(w);
+        };
+        if let Some(w) = self.active_window_override.lock().unwrap().clone() {
+            push(&mut out, w);
+        }
+        for w in Self::fixture_windows() {
+            push(&mut out, w);
+        }
+        if out.is_empty() {
+            out.push(Self::fixture_active_window());
+        }
+        out
+    }
+
+    fn describe_candidates(windows: &[ActiveWindowOut]) -> String {
+        if windows.is_empty() {
+            return "<none>".into();
+        }
+        windows
+            .iter()
+            .map(|w| {
+                format!(
+                    "{:?} (window_id={})",
+                    w.title.clone().unwrap_or_default(),
+                    w.window_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "?".into())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn drop_focused_elements(&self) -> bool {
         env_flag("SKYDRIVE_FAKE_NO_FOCUSED")
     }
@@ -137,27 +193,53 @@ impl FakeBackend {
                 format!("{action} failed: application did not come to the front"),
             ));
         }
-        let bundle = selector
-            .bundle_id
-            .clone()
-            .or_else(|| selector.app.clone())
-            .or_else(|| selector.name.clone())
-            .or_else(|| selector.path.clone());
-        let name = selector
-            .name
-            .clone()
-            .or_else(|| selector.app.clone())
-            .or(bundle.clone());
-        let window = ActiveWindowOut {
-            app: bundle,
-            name,
-            path: selector.path.clone(),
-            pid: selector.pid.unwrap_or(4242),
-            title: Some("Fake Window".into()),
-            bounds: Some([0.0, 0.0, 800.0, 600.0]),
-            layer: Some(0),
-            source: format!("fake-{action}"),
-            mismatch: None,
+        let candidates: Vec<ActiveWindowOut> = self
+            .candidate_windows()
+            .into_iter()
+            .filter(|w| w.matches_app_selector(selector))
+            .collect();
+        let window = if selector.selects_window() {
+            let matched: Vec<ActiveWindowOut> = candidates
+                .iter()
+                .filter(|w| w.matches_selector(selector))
+                .cloned()
+                .collect();
+            match matched.len() {
+                0 => {
+                    return Err(ApiError::bad_request(format!(
+                        "no window matches {} (windows: {})",
+                        selector.describe(),
+                        Self::describe_candidates(&candidates)
+                    )));
+                }
+                _ => matched[0].clone(),
+            }
+        } else if let Some(first) = candidates.into_iter().next() {
+            first
+        } else {
+            let bundle = selector
+                .bundle_id
+                .clone()
+                .or_else(|| selector.app.clone())
+                .or_else(|| selector.name.clone())
+                .or_else(|| selector.path.clone());
+            let name = selector
+                .name
+                .clone()
+                .or_else(|| selector.app.clone())
+                .or(bundle.clone());
+            ActiveWindowOut {
+                app: bundle,
+                name,
+                path: selector.path.clone(),
+                pid: selector.pid.unwrap_or(4242),
+                title: Some("Fake Window".into()),
+                bounds: Some([0.0, 0.0, 800.0, 600.0]),
+                layer: Some(0),
+                window_id: Some(selector.pid.unwrap_or(4242) as u64),
+                source: format!("fake-{action}"),
+                mismatch: None,
+            }
         };
         *self.active_window_override.lock().unwrap() = Some(window.clone());
         self.log(json!({"action": action, "selector": selector.describe(), "pid": window.pid}));
@@ -355,6 +437,9 @@ impl Backend for FakeBackend {
         if let Some(window) = self.active_window_override.lock().unwrap().clone() {
             return Some(window);
         }
+        if let Some(first) = Self::fixture_windows().into_iter().next() {
+            return Some(first);
+        }
         Some(Self::fixture_active_window())
     }
 
@@ -362,32 +447,73 @@ impl Backend for FakeBackend {
         Self::fixture_focused_window().or_else(|| self.active_window())
     }
 
-    fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
+    fn focused_window_for(&self, app: Option<&AppSelector>) -> Option<ActiveWindowOut> {
         match app {
-            Some(wanted) => {
-                let selector = AppSelector::from_app_string(wanted);
-                self.active_window()
-                    .filter(|w| w.matches_selector(&selector))
-            }
+            Some(selector) => self
+                .candidate_windows()
+                .into_iter()
+                .find(|w| w.matches_selector(selector)),
             None => self.focused_window(),
         }
     }
 
-    fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
-        if let Some(wanted) = app {
-            let selector = AppSelector::from_app_string(wanted);
-            match self.active_window() {
-                Some(window) if window.matches_selector(&selector) => {}
-                Some(window) => {
+    fn active_window_elements_for(
+        &self,
+        app: Option<&AppSelector>,
+    ) -> Result<Vec<RawElement>, ApiError> {
+        if let Some(selector) = app {
+            if selector.selects_window() {
+                let matched: Vec<ActiveWindowOut> = self
+                    .candidate_windows()
+                    .into_iter()
+                    .filter(|w| w.matches_selector(selector))
+                    .collect();
+                if matched.len() > 1 {
                     return Err(ApiError::bad_request(format!(
-                        "no window for app '{wanted}' (active: app={:?} name={:?})",
-                        window.app, window.name
+                        "window selector {} is ambiguous; matches: {}",
+                        selector.describe(),
+                        Self::describe_candidates(&matched)
                     )));
                 }
-                None => return Err(ApiError::bad_request("no active window")),
+            }
+            match self.focused_window_for(Some(selector)) {
+                Some(window) if window.matches_selector(selector) => {}
+                Some(window) => {
+                    return Err(ApiError::bad_request(format!(
+                        "no window matches {} (active: app={:?} name={:?} title={:?} window_id={:?})",
+                        selector.describe(),
+                        window.app,
+                        window.name,
+                        window.title,
+                        window.window_id
+                    )));
+                }
+                None => {
+                    return Err(ApiError::bad_request(format!(
+                        "no window matches {} (windows: {})",
+                        selector.describe(),
+                        Self::describe_candidates(&self.candidate_windows())
+                    )));
+                }
             }
         }
         Ok(self.elements())
+    }
+
+    fn app_windows(&self, selector: &AppSelector) -> Vec<ActiveWindowOut> {
+        let app_only = AppSelector {
+            window_title: None,
+            window_id: None,
+            ..selector.clone()
+        };
+        self.candidate_windows()
+            .into_iter()
+            .filter(|w| w.matches_selector(&app_only))
+            .collect()
+    }
+
+    fn window_at_point(&self, _gx: f64, _gy: f64) -> Option<ActiveWindowOut> {
+        self.active_window()
     }
 
     fn invalidate_frame_cache(&self) {

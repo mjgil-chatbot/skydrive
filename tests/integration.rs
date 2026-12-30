@@ -1475,6 +1475,122 @@ fn observe_app_filter_targets_named_app_after_open() {
 }
 
 #[test]
+fn observe_window_selector_and_guard_refuse_input_to_another_window() {
+    let h = Harness::new();
+    let normal = json!({
+        "app": "com.brave.Browser",
+        "name": "Brave Browser",
+        "path": "/Applications/Brave Browser.app",
+        "pid": 912,
+        "title": "GitHub - Brave",
+        "bounds": [0.0, 0.0, 1470.0, 919.0],
+        "layer": 0,
+        "window_id": 10,
+        "source": "cg"
+    });
+    let private = json!({
+        "app": "com.brave.Browser",
+        "name": "Brave Browser",
+        "path": "/Applications/Brave Browser.app",
+        "pid": 912,
+        "title": "GitHub - Brave (Private)",
+        "bounds": [900.0, 400.0, 1400.0, 900.0],
+        "layer": 0,
+        "window_id": 11,
+        "source": "cg"
+    });
+    let h = h.with_env("SKYDRIVE_FAKE_WINDOWS", &json!([normal, private]).to_string());
+    h.start_daemon();
+
+    // App-only observe lists both windows and flags the ambiguity.
+    let obs = h.run_json(&["observe", "--json", "--app", "com.brave.Browser"]);
+    assert_eq!(obs["ok"], json!(true));
+    assert_eq!(obs["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(obs["focused_window"]["window_id"], json!(10));
+    let degraded = obs["degraded"].as_array().unwrap();
+    assert!(
+        degraded.iter().any(|d| d == "semantics:multiple-windows"),
+        "degraded: {degraded:?}"
+    );
+
+    // A window-selected observe returns that window even when another window
+    // of the same app is frontmost, and flags that it is not frontmost.
+    let obs = h.run_json(&[
+        "observe",
+        "--json",
+        "--app",
+        "com.brave.Browser",
+        "--window-title",
+        "Private",
+    ]);
+    assert_eq!(obs["ok"], json!(true));
+    assert_eq!(obs["focused_window"]["window_id"], json!(11));
+    assert_eq!(obs["focused_window"]["title"], json!("GitHub - Brave (Private)"));
+    assert_eq!(obs["active_window"]["window_id"], json!(10));
+    let degraded = obs["degraded"].as_array().unwrap();
+    assert!(
+        degraded
+            .iter()
+            .any(|d| d == "semantics:selected-window-not-frontmost"),
+        "degraded: {degraded:?}"
+    );
+
+    // Keyboard input is refused: the frontmost window is the other window.
+    let key = h.run_json(&["act", r#"{"action":{"type":{"text":"x"}},"verify":false}"#]);
+    assert_eq!(key["ok"], json!(true));
+    assert_eq!(key["results"][0]["error"]["code"], json!("window_mismatch"));
+
+    // Pointer input in the non-selected window's area is refused too.
+    let click = h.run_json(&[
+        "act",
+        r#"{"action":{"click":{"target":{"x":20,"y":20}}},"verify":false}"#,
+    ]);
+    assert_eq!(click["results"][0]["error"]["code"], json!("window_mismatch"));
+
+    // Activating app + window_title raises the selected window; input succeeds.
+    let act = h.run_json(&[
+        "act",
+        &json!({
+            "app": "com.brave.Browser",
+            "window_title": "Private",
+            "action": {"type": {"text": "x"}},
+            "verify": false
+        })
+        .to_string(),
+    ]);
+    assert_eq!(act["ok"], json!(true));
+    assert!(act["results"][0]["error"].is_null(), "reply: {act}");
+    assert_eq!(act["active_window"]["window_id"], json!(11));
+
+    // An ambiguous window selector is a loud error with candidates.
+    let ambiguous = h.run_json(&[
+        "observe",
+        "--json",
+        "--app",
+        "com.brave.Browser",
+        "--window-title",
+        "GitHub",
+    ]);
+    assert_eq!(ambiguous["ok"], json!(false));
+    assert_eq!(ambiguous["error"]["code"], json!("bad_request"));
+}
+
+#[test]
+fn window_selector_fields_require_app() {
+    let h = Harness::new();
+    h.start_daemon();
+    let obs = h.run_json(&["observe", "--json", "--window-title", "Private"]);
+    assert_eq!(obs["ok"], json!(false));
+    assert_eq!(obs["error"]["code"], json!("bad_request"));
+    let act = h.run_json(&[
+        "act",
+        r#"{"window_title":"Private","action":{"key":{"chord":["cmd","l"]}},"verify":false}"#,
+    ]);
+    assert_eq!(act["ok"], json!(false));
+    assert_eq!(act["error"]["code"], json!("bad_request"));
+}
+
+#[test]
 fn act_activate_app_reports_landed_elapsed_and_updates_active_window() {
     let h = Harness::new();
     let log = h.path("actions.log");

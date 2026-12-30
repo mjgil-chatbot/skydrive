@@ -349,16 +349,18 @@ pub trait Backend: Send {
         self.active_window()
     }
     /// The window the walk used for an optional app-targeted observation.
-    fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
+    /// A selector carrying `window_title` / `window_id` selects one specific
+    /// window of that application instead of its focused/main window.
+    fn focused_window_for(&self, app: Option<&AppSelector>) -> Option<ActiveWindowOut> {
         if app.is_some() {
             None
         } else {
             self.focused_window()
         }
     }
-    /// Elements of the active window; when `app` is set, walk that application's
-    /// focused/main window instead of relying on ambient frontmost state.
-    fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
+    /// Elements of the active window; when `app` is set, walk the selected
+    /// application window instead of relying on ambient frontmost state.
+    fn active_window_elements_for(&self, app: Option<&AppSelector>) -> Result<Vec<RawElement>, ApiError> {
         if app.is_some() {
             return Err(ApiError::new(
                 ErrorCode::InputUnavailable,
@@ -366,6 +368,16 @@ pub trait Backend: Send {
             ));
         }
         self.active_window_elements()
+    }
+    /// Normal-layer on-screen windows of the selected application, front-to-back.
+    fn app_windows(&self, _selector: &AppSelector) -> Vec<ActiveWindowOut> {
+        Vec::new()
+    }
+    /// Frontmost window at a global display point, when the backend can tell.
+    /// Used to refuse input that would land in a different window than the
+    /// one selected by the last app/window-targeted observe or act.
+    fn window_at_point(&self, _gx: f64, _gy: f64) -> Option<ActiveWindowOut> {
+        None
     }
     /// Bring a running application to the front (macOS: NSRunningApplication activate).
     fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {

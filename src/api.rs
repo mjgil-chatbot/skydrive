@@ -69,6 +69,7 @@ pub enum ErrorCode {
     AccessibilityDenied,
     InputUnavailable,
     ElementChanged,
+    WindowMismatch,
     Timeout,
     DaemonUnavailable,
     BadRequest,
@@ -274,6 +275,14 @@ pub enum Action {
         path: Option<String>,
         #[serde(default)]
         pid: Option<u32>,
+        /// Select a specific window of the application (case-insensitive
+        /// substring of its title). Required to disambiguate when the app has
+        /// several windows.
+        #[serde(default)]
+        window_title: Option<String>,
+        /// Select a specific window of the application by platform window id.
+        #[serde(default)]
+        window_id: Option<u64>,
     },
     /// Launch an application if needed and bring it to the front.
     OpenApp {
@@ -287,6 +296,13 @@ pub enum Action {
         path: Option<String>,
         #[serde(default)]
         pid: Option<u32>,
+        /// Select a specific window of the application (case-insensitive
+        /// substring of its title).
+        #[serde(default)]
+        window_title: Option<String>,
+        /// Select a specific window of the application by platform window id.
+        #[serde(default)]
+        window_id: Option<u64>,
     },
     /// Sleep inside an action batch (bounded by the per-step limit).
     Wait {
@@ -308,6 +324,14 @@ pub struct AppSelector {
     pub path: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Select one window of the application: case-insensitive substring of
+    /// its title. `None` selects the app's focused/main window.
+    #[serde(default)]
+    pub window_title: Option<String>,
+    /// Select one window of the application by platform window id
+    /// (CGWindowID on macOS, X11 window id on Linux).
+    #[serde(default)]
+    pub window_id: Option<u64>,
 }
 
 impl AppSelector {
@@ -324,7 +348,29 @@ impl AppSelector {
             name,
             path,
             pid,
+            window_title: None,
+            window_id: None,
         }
+    }
+
+    /// Return this selector with an explicit window filter attached.
+    pub fn with_window(
+        mut self,
+        window_title: Option<String>,
+        window_id: Option<u64>,
+    ) -> Self {
+        self.window_title = window_title;
+        self.window_id = window_id;
+        self
+    }
+
+    /// True when the selector narrows the target to one specific window.
+    pub fn selects_window(&self) -> bool {
+        self.window_id.is_some()
+            || self
+                .window_title
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
     }
 
     /// Classify a single app string (the request-level `app` field and
@@ -355,30 +401,40 @@ impl AppSelector {
     }
 
     pub fn describe(&self) -> String {
-        if let Some(pid) = self.pid {
-            return format!("pid={pid}");
+        let base = if let Some(pid) = self.pid {
+            format!("pid={pid}")
+        } else if let Some(bundle) = &self.bundle_id {
+            format!("bundle_id={bundle}")
+        } else if let Some(path) = &self.path {
+            format!("path={path}")
+        } else if let Some(name) = &self.name {
+            format!("name={name}")
+        } else if let Some(app) = &self.app {
+            format!("app={app}")
+        } else {
+            "<empty>".into()
+        };
+        let mut out = base;
+        if let Some(title) = self
+            .window_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            out.push_str(&format!(" window_title={title:?}"));
         }
-        if let Some(bundle) = &self.bundle_id {
-            return format!("bundle_id={bundle}");
+        if let Some(id) = self.window_id {
+            out.push_str(&format!(" window_id={id}"));
         }
-        if let Some(path) = &self.path {
-            return format!("path={path}");
-        }
-        if let Some(name) = &self.name {
-            return format!("name={name}");
-        }
-        if let Some(app) = &self.app {
-            return format!("app={app}");
-        }
-        "<empty>".into()
+        out
     }
 
     /// True when a selector was given at all.
     pub fn is_empty(&self) -> bool {
-        self.app.is_none()
-            && self.bundle_id.is_none()
-            && self.name.is_none()
-            && self.path.is_none()
+        self.app.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self.bundle_id.as_ref().is_none_or(|v| v.trim().is_empty())
+            && self.name.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self.path.as_deref().is_none_or(|v| v.trim().is_empty())
             && self.pid.is_none()
     }
 }
@@ -412,6 +468,8 @@ impl Action {
                 name,
                 path,
                 pid,
+                window_title,
+                window_id,
             }
             | Action::OpenApp {
                 app,
@@ -419,13 +477,18 @@ impl Action {
                 name,
                 path,
                 pid,
-            } => Some(AppSelector::new(
-                app.clone(),
-                bundle_id.clone(),
-                name.clone(),
-                path.clone(),
-                *pid,
-            )),
+                window_title,
+                window_id,
+            } => Some(
+                AppSelector::new(
+                    app.clone(),
+                    bundle_id.clone(),
+                    name.clone(),
+                    path.clone(),
+                    *pid,
+                )
+                .with_window(window_title.clone(), *window_id),
+            ),
             _ => None,
         }
     }
@@ -459,6 +522,12 @@ pub struct ObserveArgs {
     /// Walk this application's focused/main window instead of the ambient frontmost one.
     #[serde(default)]
     pub app: Option<String>,
+    /// With `app`: select a specific window by title substring (case-insensitive).
+    #[serde(default)]
+    pub window_title: Option<String>,
+    /// With `app`: select a specific window by platform window id.
+    #[serde(default)]
+    pub window_id: Option<u64>,
 }
 
 impl Default for ObserveArgs {
@@ -472,6 +541,8 @@ impl Default for ObserveArgs {
             format: None,
             text_limit: None,
             app: None,
+            window_title: None,
+            window_id: None,
         }
     }
 }
@@ -493,6 +564,12 @@ pub struct ActArgs {
     /// Activate this application before running the steps (bundle id and/or name).
     #[serde(default)]
     pub app: Option<String>,
+    /// With `app`: activate/select this specific window of the application.
+    #[serde(default)]
+    pub window_title: Option<String>,
+    /// With `app`: select this specific window by platform window id.
+    #[serde(default)]
+    pub window_id: Option<u64>,
     /// Wait this long before the post-action observation (default 120 ms).
     #[serde(default)]
     pub settle_ms: Option<u64>,
@@ -626,6 +703,11 @@ pub struct ActiveWindowOut {
     /// Window layer (0 = normal app window).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<i64>,
+    /// Platform window identity: CGWindowID on macOS, X11 window id on Linux.
+    /// Lets a caller verify that input will land in the window it selected
+    /// when an application has several windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
     /// How the window was resolved: `cg` | `ax` | `workspace` | `fake`.
     pub source: String,
     /// Set when AX / NSWorkspace / CGWindowList disagreed about the frontmost app.
@@ -643,13 +725,44 @@ impl ActiveWindowOut {
             title: Some(title.into()),
             bounds: Some([0.0, 0.0, 800.0, 600.0]),
             layer: Some(0),
+            window_id: Some(pid as u64),
             source: "fake".into(),
             mismatch: None,
         }
     }
 
-    /// True when this window belongs to the selector's application.
+    /// True when this window belongs to the selector's application and, when
+    /// the selector names a window (`window_title` / `window_id`), is that
+    /// exact window.
     pub fn matches_selector(&self, selector: &AppSelector) -> bool {
+        if !self.matches_app_selector(selector) {
+            return false;
+        }
+        if let Some(id) = selector.window_id {
+            if self.window_id != Some(id) {
+                return false;
+            }
+        }
+        if let Some(want) = selector
+            .window_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            match &self.title {
+                Some(have)
+                    if have
+                        .to_ascii_lowercase()
+                        .contains(&want.to_ascii_lowercase()) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// True when this window belongs to the selector's application (ignoring
+    /// any `window_title` / `window_id` window filter).
+    pub fn matches_app_selector(&self, selector: &AppSelector) -> bool {
         if let Some(pid) = selector.pid {
             return self.pid == pid;
         }
@@ -710,6 +823,43 @@ pub struct DisplayOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_selector_matches_only_its_window() {
+        let mut win = ActiveWindowOut::fake(
+            912,
+            "com.brave.Browser",
+            "Brave Browser",
+            "GitHub - Brave (Private)",
+        );
+        win.window_id = Some(11);
+        let app = AppSelector::from_app_string("com.brave.Browser");
+        assert!(win.matches_selector(&app));
+        let by_title = app.clone().with_window(Some("private".into()), None);
+        assert!(win.matches_selector(&by_title));
+        let wrong_title = app.clone().with_window(Some("Normal".into()), None);
+        assert!(!win.matches_selector(&wrong_title));
+        let by_id = app.clone().with_window(None, Some(11));
+        assert!(win.matches_selector(&by_id));
+        let wrong_id = app.clone().with_window(None, Some(10));
+        assert!(!win.matches_selector(&wrong_id));
+        let mut other = win.clone();
+        other.window_id = Some(10);
+        other.title = Some("GitHub".into());
+        assert!(!other.matches_selector(&by_title));
+        assert!(other.matches_app_selector(&app));
+        assert!(other.matches_selector(&app));
+        let selector = app.clone().with_window(Some("Private".into()), None);
+        assert!(selector.describe().contains("window_title"));
+        assert!(selector.selects_window());
+        assert!(!AppSelector::from_app_string("Brave").selects_window());
+    }
+
+    #[test]
+    fn window_mismatch_error_code_serializes() {
+        let value = serde_json::to_value(ErrorCode::WindowMismatch).unwrap();
+        assert_eq!(value, Value::String("window_mismatch".into()));
+    }
 
     #[test]
     fn ok_map_marks_ok_and_keeps_fields() {

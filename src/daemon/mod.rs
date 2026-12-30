@@ -87,6 +87,10 @@ pub struct Daemon {
     pub started_instant: Instant,
     pub held: Vec<HeldChord>,
     pub stored_elements: HashMap<String, StoredElement>,
+    /// Window selected by the last app/window-targeted observe or act. While
+    /// set, pointer/keyboard input is refused with `window_mismatch` if the
+    /// frontmost window at the target is a different window of the app.
+    pub window_guard: Option<ActiveWindowOut>,
     observation_counter: u64,
     pub recorder: Recorder,
     pub hud: Hud,
@@ -118,6 +122,7 @@ impl Daemon {
             started_instant: Instant::now(),
             held: Vec::new(),
             stored_elements: HashMap::new(),
+            window_guard: None,
             observation_counter: 0,
             recorder,
             hud,
@@ -569,11 +574,26 @@ impl Daemon {
         let mut focused: Option<FocusedOut> = None;
         let mut stored: HashMap<String, StoredElement> = HashMap::new();
 
+        let selector: Option<AppSelector> = match args.app.as_deref() {
+            Some(app) => Some(
+                AppSelector::from_app_string(app)
+                    .with_window(args.window_title.clone(), args.window_id),
+            ),
+            None => {
+                if args.window_title.is_some() || args.window_id.is_some() {
+                    return Err(ApiError::bad_request(
+                        "window_title/window_id require app",
+                    ));
+                }
+                None
+            }
+        };
+
         let semantics_requested = args.include_semantics && self.backend.capabilities().semantics;
         let mut semantics_error: Option<String> = None;
         let mut focused_window: Option<ActiveWindowOut> = None;
         if semantics_requested {
-            match self.backend.active_window_elements_for(args.app.as_deref()) {
+            match self.backend.active_window_elements_for(selector.as_ref()) {
                 Err(e) => {
                     // An explicit app filter must fail loudly rather than degrade:
                     // otherwise the reply looks like an observation of another app.
@@ -583,7 +603,7 @@ impl Daemon {
                     semantics_error = Some(format!("semantics:{}", e.code.as_str()));
                 }
                 Ok(raw_elements) => {
-                    focused_window = self.backend.focused_window_for(args.app.as_deref());
+                    focused_window = self.backend.focused_window_for(selector.as_ref());
                     for (index, raw) in raw_elements.into_iter().enumerate() {
                         let reference = format!("e{}", index + 1);
                         let (px, py) =
@@ -634,6 +654,12 @@ impl Daemon {
         }
         self.stored_elements = stored;
         let active_window = self.backend.active_window();
+        // An app/window-targeted observation guards subsequent input: it may
+        // only reach the window that was actually selected.
+        self.window_guard = match (&selector, &focused_window) {
+            (Some(_), Some(w)) => Some(w.clone()),
+            _ => None,
+        };
 
         self.observation_counter += 1;
         let observation_id = format!("obs-{:06}", self.observation_counter);
@@ -742,6 +768,12 @@ impl Daemon {
                 None => Value::Null,
             },
         );
+        if let Some(sel) = &selector {
+            out.insert(
+                "windows".into(),
+                serde_json::to_value(self.backend.app_windows(sel)).unwrap(),
+            );
+        }
         out.insert("captured_at".into(), json!(captured_at));
         let mut degraded = self.degraded_list(&displays);
         if let Some(err) = &semantics_error {
@@ -753,11 +785,24 @@ impl Daemon {
                     degraded.push("semantics:frontmost-mismatch".into());
                 }
             }
-            if args.app.is_none() {
+            if let Some(sel) = &selector {
+                let candidates = self.backend.app_windows(sel);
+                if candidates.len() > 1 && !sel.selects_window() {
+                    degraded.push("semantics:multiple-windows".into());
+                }
                 if let (Some(aw), Some(fw)) = (&active_window, &focused_window) {
-                    if aw.pid != fw.pid {
-                        degraded.push("semantics:focus-mismatch".into());
+                    let same_pid = aw.pid == fw.pid;
+                    let different_window = match (aw.window_id, fw.window_id) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => aw.title != fw.title,
+                    };
+                    if same_pid && different_window && aw.layer.unwrap_or(0) == 0 {
+                        degraded.push("semantics:selected-window-not-frontmost".into());
                     }
+                }
+            } else if let (Some(aw), Some(fw)) = (&active_window, &focused_window) {
+                if aw.pid != fw.pid {
+                    degraded.push("semantics:focus-mismatch".into());
                 }
             }
             if focused.is_none() {
@@ -825,14 +870,21 @@ impl Daemon {
             ));
         }
 
+        if (args.window_title.is_some() || args.window_id.is_some()) && args.app.is_none() {
+            return Err(ApiError::bad_request(
+                "window_title/window_id require app",
+            ));
+        }
         self.control.reset();
         let displays = self.all_displays()?;
         let display = self.pick_display(&displays, args.monitor_id.as_deref())?;
         let batch_started = Instant::now();
         if let Some(app) = args.app.as_deref() {
-            let selector = AppSelector::from_app_string(app);
+            let selector = AppSelector::from_app_string(app)
+                .with_window(args.window_title.clone(), args.window_id);
             let t = Instant::now();
-            self.backend.activate_app(&selector)?;
+            let window = self.backend.activate_app(&selector)?;
+            self.window_guard = Some(window);
             crate::log::info(format!(
                 "act: activate {:.1} ms",
                 t.elapsed().as_secs_f64() * 1000.0
@@ -950,6 +1002,8 @@ impl Daemon {
             let observe_args = ObserveArgs {
                 monitor_id: Some(display.monitor_id.clone()),
                 app: args.app.clone(),
+                window_title: args.window_title.clone(),
+                window_id: args.window_id,
                 ..ObserveArgs::default()
             };
             match self.observe(&observe_args) {
@@ -1009,6 +1063,36 @@ impl Daemon {
             ));
         }
         Ok(stored)
+    }
+
+    /// Refuse pointer input that would land in a different window than the
+    /// app/window-selected observation or act that set the guard.
+    fn check_pointer_guard(&self, kind: &str, gx: f64, gy: f64) -> Result<(), ApiError> {
+        let Some(expected) = self.window_guard.as_ref() else {
+            return Ok(());
+        };
+        let Some(actual) = self.backend.window_at_point(gx, gy) else {
+            return Ok(());
+        };
+        if window_guard_allows(expected, &actual) {
+            return Ok(());
+        }
+        Err(window_mismatch_error(kind, expected, &actual))
+    }
+
+    /// Refuse keyboard/text input when the frontmost window is not the window
+    /// selected by the last app/window-targeted observation or act.
+    fn check_key_guard(&self, kind: &str) -> Result<(), ApiError> {
+        let Some(expected) = self.window_guard.as_ref() else {
+            return Ok(());
+        };
+        let Some(actual) = self.backend.active_window() else {
+            return Ok(());
+        };
+        if window_guard_allows(expected, &actual) {
+            return Ok(());
+        }
+        Err(window_mismatch_error(kind, expected, &actual))
     }
 
     fn element_roi(&self, display: &DisplayInfo, frame_px: [f64; 4]) -> Roi {
@@ -1103,6 +1187,7 @@ impl Daemon {
             } => {
                 let (px, py) = self.resolve_point(target, display)?;
                 let (gx, gy) = px_to_global_points(px, py, &display.out());
+                self.check_pointer_guard(kind, gx, gy)?;
                 target_desc = format!("click {button:?} x{count} ({px:.0},{py:.0})");
                 record_detail =
                     json!({"action": kind, "button": button, "count": count, "x": px, "y": py});
@@ -1114,6 +1199,7 @@ impl Daemon {
                 let (tx, ty) = self.resolve_point(to, display)?;
                 let (fgx, fgy) = px_to_global_points(fx, fy, &display.out());
                 let (tgx, tgy) = px_to_global_points(tx, ty, &display.out());
+                self.check_pointer_guard(kind, fgx, fgy)?;
                 target_desc = format!("drag ({fx:.0},{fy:.0})->({tx:.0},{ty:.0})");
                 record_detail =
                     json!({"action": kind, "from": [fx, fy], "to": [tx, ty], "button": button});
@@ -1123,6 +1209,7 @@ impl Daemon {
             Action::Scroll { target, dx, dy } => {
                 let (px, py) = self.resolve_point(target, display)?;
                 let (gx, gy) = px_to_global_points(px, py, &display.out());
+                self.check_pointer_guard(kind, gx, gy)?;
                 target_desc = format!("scroll ({px:.0},{py:.0}) dx={dx} dy={dy}");
                 record_detail = json!({"action": kind, "dx": dx, "dy": dy, "x": px, "y": py});
                 let roi = self.point_roi(display, px, py);
@@ -1130,6 +1217,7 @@ impl Daemon {
             }
             Action::Key { chord } => {
                 let parsed = parse_chord(chord)?;
+                self.check_key_guard(kind)?;
                 target_desc = format!("key {chord:?}");
                 record_detail = json!({"action": kind, "chord": chord});
                 let roi = Self::full_roi(display);
@@ -1137,6 +1225,7 @@ impl Daemon {
             }
             Action::Hold { chord, duration_ms } => {
                 let parsed = parse_chord(chord)?;
+                self.check_key_guard(kind)?;
                 target_desc = format!("hold {chord:?} {}ms", duration_ms);
                 record_detail = json!({"action": kind, "chord": chord, "duration_ms": duration_ms});
                 let roi = Self::full_roi(display);
@@ -1169,6 +1258,7 @@ impl Daemon {
                 }
             }
             Action::Release { chord } => {
+                self.check_key_guard(kind)?;
                 if chord.is_empty() {
                     target_desc = "release all".into();
                     let released = self.release_held(None)?;
@@ -1182,6 +1272,7 @@ impl Daemon {
                 Ok(None)
             }
             Action::Type { text, delay_ms } => {
+                self.check_key_guard(kind)?;
                 let chars = text.chars().count().max(1) as u64;
                 let requested = delay_ms.unwrap_or(self.cfg.input.type_delay_ms);
                 // Keep typing inside the per-step bound (STEP_BOUND) by shortening the delay.
@@ -1242,6 +1333,8 @@ impl Daemon {
                 name,
                 path,
                 pid,
+                window_title,
+                window_id,
             } => {
                 let selector = AppSelector::new(
                     app.clone(),
@@ -1249,10 +1342,12 @@ impl Daemon {
                     name.clone(),
                     path.clone(),
                     *pid,
-                );
+                )
+                .with_window(window_title.clone(), *window_id);
                 target_desc = format!("activate_app {}", selector.describe());
                 record_detail = json!({"action": kind, "selector": selector.describe()});
                 let window = self.backend.activate_app(&selector)?;
+                self.window_guard = Some(window.clone());
                 Ok(Some(window.matches_selector(&selector)))
             }
             Action::OpenApp {
@@ -1261,6 +1356,8 @@ impl Daemon {
                 name,
                 path,
                 pid,
+                window_title,
+                window_id,
             } => {
                 let selector = AppSelector::new(
                     app.clone(),
@@ -1268,10 +1365,12 @@ impl Daemon {
                     name.clone(),
                     path.clone(),
                     *pid,
-                );
+                )
+                .with_window(window_title.clone(), *window_id);
                 target_desc = format!("open_app {}", selector.describe());
                 record_detail = json!({"action": kind, "selector": selector.describe()});
                 let window = self.backend.open_app(&selector)?;
+                self.window_guard = Some(window.clone());
                 Ok(Some(window.matches_selector(&selector)))
             }
             Action::Wait { ms } => {
@@ -1729,6 +1828,7 @@ impl ErrorCode {
             ErrorCode::AccessibilityDenied => "accessibility_denied",
             ErrorCode::InputUnavailable => "input_unavailable",
             ErrorCode::ElementChanged => "element_changed",
+            ErrorCode::WindowMismatch => "window_mismatch",
             ErrorCode::Timeout => "timeout",
             ErrorCode::DaemonUnavailable => "daemon_unavailable",
             ErrorCode::BadRequest => "bad_request",
@@ -1739,6 +1839,37 @@ impl ErrorCode {
 // Used by the server loop to share one daemon across connections.
 pub type SharedDaemon = Arc<std::sync::Mutex<Daemon>>;
 
+/// Whether input aimed at `expected` may reach `actual`: the same process and
+/// the same window (by id, or by title when ids are unavailable). Higher-layer
+/// windows of the same process (menus, popovers, sheets) are allowed.
+fn window_guard_allows(expected: &ActiveWindowOut, actual: &ActiveWindowOut) -> bool {
+    if expected.pid != actual.pid {
+        return false;
+    }
+    match (expected.window_id, actual.window_id) {
+        (Some(a), Some(b)) => a == b || actual.layer.unwrap_or(0) > 0,
+        _ => match (&expected.title, &actual.title) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    }
+}
+
+fn window_mismatch_error(
+    kind: &str,
+    expected: &ActiveWindowOut,
+    actual: &ActiveWindowOut,
+) -> ApiError {
+    ApiError::new(
+        ErrorCode::WindowMismatch,
+        format!(
+            "refusing {kind}: input would reach app={:?} name={:?} title={:?} window_id={:?}, but the selected window is app={:?} name={:?} title={:?} window_id={:?}; re-observe with app + window_title/window_id and activate that window first",
+            actual.app, actual.name, actual.title, actual.window_id,
+            expected.app, expected.name, expected.title, expected.window_id
+        ),
+    )
+}
+
 /// Compact active-window description stored in facts/events (never in API replies).
 fn active_window_detail(window: Option<&ActiveWindowOut>) -> Value {
     match window {
@@ -1747,6 +1878,7 @@ fn active_window_detail(window: Option<&ActiveWindowOut>) -> Value {
             "name": w.name,
             "pid": w.pid,
             "title": w.title,
+            "window_id": w.window_id,
             "source": w.source,
         }),
         None => Value::Null,

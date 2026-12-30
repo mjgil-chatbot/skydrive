@@ -29,7 +29,7 @@ use objc2_core_graphics::{
     CGMouseButton, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
     CGRequestScreenCaptureAccess, CGScrollEventUnit, CGWarpMouseCursorPosition,
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
-    kCGWindowLayer, kCGWindowName, kCGWindowOwnerPID,
+    kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVImageBuffer;
@@ -313,7 +313,7 @@ impl Backend for MacBackend {
 
     fn active_window_elements_for(
         &self,
-        app_filter: Option<&str>,
+        app_filter: Option<&AppSelector>,
     ) -> Result<Vec<RawElement>, ApiError> {
         if !unsafe { AXIsProcessTrusted() } {
             return Err(ApiError::new(
@@ -322,13 +322,48 @@ impl Backend for MacBackend {
             ));
         }
         let system_wide = unsafe { objc2_application_services::AXUIElementCreateSystemWide() };
+        let mut selected_window: Option<CgWindow> = None;
         let app: CFRetained<AXUIElement> = match app_filter {
-            Some(filter) => {
-                let selector = AppSelector::from_app_string(filter);
-                let running = find_running_app(&selector).ok_or_else(|| {
-                    ApiError::bad_request(format!("no running application matches '{filter}'"))
+            Some(selector) => {
+                let running = find_running_app(selector).ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "no running application matches '{}'",
+                        selector.describe()
+                    ))
                 })?;
-                app_element_for_pid(running.processIdentifier())
+                let pid = running.processIdentifier().max(0) as u32;
+                if selector.selects_window() {
+                    let windows = cg_windows_for_pid(pid);
+                    let candidates: Vec<ActiveWindowOut> =
+                        windows.iter().map(cg_window_active).collect();
+                    let matched: Vec<&ActiveWindowOut> = candidates
+                        .iter()
+                        .filter(|w| w.matches_selector(selector))
+                        .collect();
+                    let chosen = match matched.len() {
+                        0 => {
+                            return Err(ApiError::bad_request(format!(
+                                "no window of {} matches the window selector (windows: {})",
+                                selector.describe(),
+                                describe_window_candidates(&candidates)
+                            )));
+                        }
+                        1 => matched[0].clone(),
+                        _ => {
+                            let owned: Vec<ActiveWindowOut> =
+                                matched.iter().map(|w| (*w).clone()).collect();
+                            return Err(ApiError::bad_request(format!(
+                                "window selector {} is ambiguous; matches: {}",
+                                selector.describe(),
+                                describe_window_candidates(&owned)
+                            )));
+                        }
+                    };
+                    selected_window = windows
+                        .into_iter()
+                        .find(|w| Some(w.window_id) == chosen.window_id);
+                }
+                app_element_for_pid(pid as libc::pid_t)
             }
             None => {
                 // Resolve the frontmost app across AX / NSWorkspace / CGWindowList
@@ -342,9 +377,21 @@ impl Backend for MacBackend {
                 app_element_for_pid(choice.pid as libc::pid_t)
             }
         };
-        let window = ax_app_window(&app).ok_or_else(|| {
-            ApiError::new(ErrorCode::NoDisplay, "no focused window for the active app")
-        })?;
+        let window = match &selected_window {
+            Some(cg) => ax_window_matching(&app, cg).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NoDisplay,
+                    format!(
+                        "no accessibility window matches selected window {:?} (window_id={})",
+                        cg.title.clone().unwrap_or_default(),
+                        cg.window_id
+                    ),
+                )
+            })?,
+            None => ax_app_window(&app).ok_or_else(|| {
+                ApiError::new(ErrorCode::NoDisplay, "no focused window for the active app")
+            })?,
+        };
 
         let mut registry: HashMap<u64, SendAx> = HashMap::new();
         let mut elements: Vec<RawElement> = Vec::new();
@@ -416,33 +463,69 @@ impl Backend for MacBackend {
         }
     }
 
-    fn focused_window_for(&self, app: Option<&str>) -> Option<ActiveWindowOut> {
+    fn focused_window_for(&self, app: Option<&AppSelector>) -> Option<ActiveWindowOut> {
         match app {
-            Some(filter) => {
-                let selector = AppSelector::from_app_string(filter);
-                let running = find_running_app(&selector)?;
-                let pid = running.processIdentifier() as u32;
-                let mut out = ActiveWindowOut {
-                    app: running.bundleIdentifier().map(|s| s.to_string()),
-                    name: running.localizedName().map(|s| s.to_string()),
-                    path: running_bundle_path(&running),
-                    pid,
-                    title: None,
-                    bounds: None,
-                    layer: None,
-                    source: "ax-app".into(),
-                    mismatch: None,
-                };
-                let app_el = app_element_for_pid(pid as libc::pid_t);
-                if let Some(window) = ax_app_window(&app_el) {
-                    out.title = attr_string(&window, "AXTitle");
-                    out.bounds = ax_window_frame(&window);
-                    out.layer = Some(0);
+            Some(selector) => {
+                let running = find_running_app(selector)?;
+                let pid = running.processIdentifier().max(0) as u32;
+                let candidates: Vec<ActiveWindowOut> = cg_windows_for_pid(pid)
+                    .iter()
+                    .map(cg_window_active)
+                    .collect();
+                if selector.selects_window() {
+                    return candidates
+                        .into_iter()
+                        .find(|w| w.matches_selector(selector));
                 }
-                Some(out)
+                // Default: the app's AX focused/main window, mapped to its
+                // CGWindowID by frame bounds so callers can verify the identity.
+                let app_el = app_element_for_pid(pid as libc::pid_t);
+                if let Some(axw) = ax_app_window(&app_el) {
+                    let frame = ax_window_frame(&axw);
+                    let title = attr_string(&axw, "AXTitle");
+                    if let Some(found) = candidates.iter().find(|w| {
+                        frames_close(w.bounds.as_ref(), frame.as_ref())
+                            || (title.is_some() && w.title == title)
+                    }) {
+                        return Some(found.clone());
+                    }
+                    // AX knows a window that CGWindowList did not expose.
+                    return Some(ActiveWindowOut {
+                        app: running.bundleIdentifier().map(|s| s.to_string()),
+                        name: running.localizedName().map(|s| s.to_string()),
+                        path: running_bundle_path(&running),
+                        pid,
+                        title,
+                        bounds: frame,
+                        layer: Some(0),
+                        window_id: None,
+                        source: "ax-app".into(),
+                        mismatch: None,
+                    });
+                }
+                candidates.into_iter().next()
             }
             None => self.focused_window(),
         }
+    }
+
+    fn app_windows(&self, selector: &AppSelector) -> Vec<ActiveWindowOut> {
+        let Some(running) = find_running_app(selector) else {
+            return Vec::new();
+        };
+        let pid = running.processIdentifier().max(0) as u32;
+        cg_windows_for_pid(pid)
+            .iter()
+            .map(cg_window_active)
+            .collect()
+    }
+
+    fn window_at_point(&self, gx: f64, gy: f64) -> Option<ActiveWindowOut> {
+        let hit = cg_windows_on_screen().into_iter().find(|w| {
+            let [x, y, width, height] = w.bounds;
+            gx >= x && gx <= x + width && gy >= y && gy <= y + height
+        })?;
+        Some(cg_window_active(&hit))
     }
 
     fn activate_app(&self, selector: &AppSelector) -> Result<ActiveWindowOut, ApiError> {
@@ -458,16 +541,60 @@ impl Backend for MacBackend {
             ))
         })?;
         let pid = running.processIdentifier();
-        let pid_selector = AppSelector {
-            pid: Some(pid as u32),
-            ..AppSelector::default()
+        let pid_u32 = pid.max(0) as u32;
+
+        // Resolve the exact window when the selector names one; otherwise the
+        // target is the app's frontmost window.
+        let candidates: Vec<CgWindow> = cg_windows_for_pid(pid_u32);
+        let target: Option<CgWindow> = if selector.selects_window() {
+            let marked: Vec<ActiveWindowOut> =
+                candidates.iter().map(cg_window_active).collect();
+            let matched: Vec<&ActiveWindowOut> = marked
+                .iter()
+                .filter(|w| w.matches_selector(selector))
+                .collect();
+            match matched.len() {
+                0 => {
+                    return Err(ApiError::bad_request(format!(
+                        "no window of {} matches the window selector (windows: {})",
+                        selector.describe(),
+                        describe_window_candidates(&marked)
+                    )));
+                }
+                1 => {
+                    let id = matched[0].window_id;
+                    candidates
+                        .iter()
+                        .find(|w| Some(w.window_id) == id)
+                        .cloned()
+                }
+                _ => {
+                    let matched_owned: Vec<ActiveWindowOut> =
+                        matched.iter().map(|w| (*w).clone()).collect();
+                    return Err(ApiError::bad_request(format!(
+                        "window selector {} is ambiguous; matches: {}",
+                        selector.describe(),
+                        describe_window_candidates(&matched_owned)
+                    )));
+                }
+            }
+        } else {
+            None
         };
-        // Already frontmost: report it without asking the OS to re-activate.
-        if let Some(window) = resolve_focused_window() {
-            if window.matches_selector(&pid_selector) {
-                return Ok(window);
+
+        // Already frontmost? Compare the window identity, not just the pid: an
+        // application with several windows may have a different one in front.
+        if let Some(front) = resolve_focused_window() {
+            let same_app = front.pid == pid_u32;
+            let same_window = match &target {
+                Some(t) => front.window_id == Some(t.window_id),
+                None => same_app,
+            };
+            if same_app && same_window {
+                return Ok(front);
             }
         }
+
         // `/usr/bin/open` performs the WindowServer activation that makes key
         // events actually route to the app on current macOS, and returns as soon
         // as LaunchServices accepts it instead of waiting on AppKit polling.
@@ -493,24 +620,66 @@ impl Backend for MacBackend {
             let _ = running
                 .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
         }
+
+        // Raise the selected AX window so the app's own choice of key window
+        // cannot bring a different window of the same app to the front.
+        if let Some(t) = &target {
+            let app_el = app_element_for_pid(pid);
+            if let Some(axw) = ax_window_matching(&app_el, t) {
+                let raise = CFString::from_str("AXRaise");
+                let _ = unsafe { axw.perform_action(&raise) };
+            }
+        }
+
         let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             if let Some(window) = resolve_focused_window() {
-                if window.matches_selector(&pid_selector) {
+                let same_app = window.pid == pid_u32;
+                let ok = same_app
+                    && match &target {
+                        Some(t) => window.window_id == Some(t.window_id),
+                        None => true,
+                    };
+                if ok {
                     return Ok(window);
                 }
             }
             if Instant::now() >= deadline {
-                let active = resolve_focused_window()
-                    .map(|w| w.pid.to_string())
+                let actual = resolve_focused_window();
+                let actual_desc = actual
+                    .as_ref()
+                    .map(|w| {
+                        format!(
+                            "app={:?} name={:?} title={:?} window_id={:?} layer={:?}",
+                            w.app, w.name, w.title, w.window_id, w.layer
+                        )
+                    })
                     .unwrap_or_else(|| "none".into());
-                return Err(ApiError::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "activated {} (pid {pid}) but the frontmost window is still pid {active}",
-                        selector.describe()
-                    ),
-                ));
+                return match &target {
+                    Some(t) => {
+                        let all: Vec<ActiveWindowOut> = candidates
+                            .iter()
+                            .map(cg_window_active)
+                            .collect();
+                        Err(ApiError::new(
+                            ErrorCode::WindowMismatch,
+                            format!(
+                                "activated {} but selected window {:?} (window_id={}) is not frontmost; frontmost: {actual_desc}; windows: {}",
+                                selector.describe(),
+                                t.title.clone().unwrap_or_default(),
+                                t.window_id,
+                                describe_window_candidates(&all)
+                            ),
+                        ))
+                    }
+                    None => Err(ApiError::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "activated {} (pid {pid}) but the frontmost window is {actual_desc}",
+                            selector.describe()
+                        ),
+                    )),
+                };
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -529,6 +698,8 @@ impl Backend for MacBackend {
         let effective = match &resolved_id {
             Some(id) => AppSelector {
                 bundle_id: Some(id.clone()),
+                window_title: selector.window_title.clone(),
+                window_id: selector.window_id,
                 ..AppSelector::default()
             },
             None => selector.clone(),
@@ -1454,6 +1625,7 @@ fn running_candidate(app: &NSRunningApplication) -> FocusCandidate {
         title: None,
         bounds: None,
         layer: None,
+        window_id: None,
     }
 }
 
@@ -1521,37 +1693,59 @@ fn workspace_focus_candidate() -> Option<FocusCandidate> {
         .map(|app| running_candidate(&app))
 }
 
-/// First normal-layer (layer 0) on-screen window in CGWindowList front-to-back order.
-fn cg_front_window() -> Option<FocusCandidate> {
+/// One on-screen window from CGWindowListCopyWindowInfo (front-to-back order).
+#[derive(Debug, Clone)]
+struct CgWindow {
+    window_id: u64,
+    pid: u32,
+    layer: i64,
+    title: Option<String>,
+    bounds: [f64; 4],
+}
+
+fn cg_windows_on_screen() -> Vec<CgWindow> {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return Vec::new();
+    };
     let typed: &CFArray<CFType> = unsafe { list.as_opaque().cast_unchecked::<CFType>() };
-    let (key_layer, key_pid, key_name, key_bounds) = unsafe {
+    let (key_number, key_layer, key_pid, key_name, key_bounds) = unsafe {
         (
+            kCGWindowNumber,
             kCGWindowLayer,
             kCGWindowOwnerPID,
             kCGWindowName,
             kCGWindowBounds,
         )
     };
+    let mut out = Vec::new();
     for item in typed.iter() {
         let Ok(dict) = item.downcast::<CFDictionary>() else {
             continue;
         };
         let dict: &CFDictionary<CFString, CFType> = unsafe { dict.cast_unchecked() };
-        let layer = dict
+        let Some(layer) = dict
             .get(key_layer)
             .and_then(|v| v.downcast::<CFNumber>().ok())
-            .and_then(|n| n.as_i64());
-        if layer != Some(0) {
+            .and_then(|n| n.as_i64())
+        else {
             continue;
-        }
+        };
         let Some(pid) = dict
             .get(key_pid)
             .and_then(|v| v.downcast::<CFNumber>().ok())
             .and_then(|n| n.as_i64())
             .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let Some(window_id) = dict
+            .get(key_number)
+            .and_then(|v| v.downcast::<CFNumber>().ok())
+            .and_then(|n| n.as_i64())
+            .filter(|v| *v >= 0)
+            .map(|v| v as u64)
         else {
             continue;
         };
@@ -1579,22 +1773,111 @@ fn cg_front_window() -> Option<FocusCandidate> {
                     None
                 }
             });
-        if bounds.is_none() {
+        let Some(bounds) = bounds else {
             continue;
-        }
-        let running =
-            NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t);
-        let mut candidate = running
-            .as_deref()
-            .map(running_candidate)
-            .unwrap_or_else(|| FocusCandidate::new(pid as u32));
-        candidate.pid = pid as u32;
-        candidate.title = title;
-        candidate.bounds = bounds;
-        candidate.layer = layer;
-        return Some(candidate);
+        };
+        out.push(CgWindow {
+            window_id,
+            pid: pid as u32,
+            layer,
+            title,
+            bounds,
+        });
+    }
+    out
+}
+
+fn cg_window_active(window: &CgWindow) -> ActiveWindowOut {
+    let mut out = ActiveWindowOut {
+        app: None,
+        name: None,
+        path: None,
+        pid: window.pid,
+        title: window.title.clone(),
+        bounds: Some(window.bounds),
+        layer: Some(window.layer),
+        window_id: Some(window.window_id),
+        source: "cg".into(),
+        mismatch: None,
+    };
+    enrich_from_running(&mut out);
+    out
+}
+
+/// Normal-layer (layer 0) on-screen windows of one process, front-to-back.
+fn cg_windows_for_pid(pid: u32) -> Vec<CgWindow> {
+    cg_windows_on_screen()
+        .into_iter()
+        .filter(|w| w.pid == pid && w.layer == 0)
+        .collect()
+}
+
+fn describe_window_candidates(windows: &[ActiveWindowOut]) -> String {
+    if windows.is_empty() {
+        return "<none>".into();
+    }
+    windows
+        .iter()
+        .map(|w| {
+            format!(
+                "{:?} (window_id={})",
+                w.title.clone().unwrap_or_default(),
+                w.window_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "?".into())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn frames_close(bounds: Option<&[f64; 4]>, frame: Option<&[f64; 4]>) -> bool {
+    match (bounds, frame) {
+        (Some(b), Some(f)) => (0..4).all(|i| (b[i] - f[i]).abs() <= 4.0),
+        _ => false,
+    }
+}
+
+fn ax_windows_of(app: &AXUIElement) -> Vec<CFRetained<AXUIElement>> {
+    attr_objects(app, "AXWindows")
+        .into_iter()
+        .filter_map(|item| item.downcast::<AXUIElement>().ok())
+        .collect()
+}
+
+/// AX window matching a CG window by frame bounds (preferred) or exact title.
+fn ax_window_matching(app: &AXUIElement, cg: &CgWindow) -> Option<CFRetained<AXUIElement>> {
+    let windows = ax_windows_of(app);
+    if let Some(found) = windows.iter().find(|w| {
+        let frame = ax_window_frame(w);
+        frames_close(Some(&cg.bounds), frame.as_ref())
+    }) {
+        return Some(found.clone());
+    }
+    if let Some(title) = &cg.title {
+        return windows
+            .iter()
+            .find(|w| attr_string(w, "AXTitle").as_deref() == Some(title.as_str()))
+            .cloned();
     }
     None
+}
+
+/// First normal-layer (layer 0) on-screen window in CGWindowList front-to-back order.
+fn cg_front_window() -> Option<FocusCandidate> {
+    let window = cg_windows_on_screen().into_iter().find(|w| w.layer == 0)?;
+    let running =
+        NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid as libc::pid_t);
+    let mut candidate = running
+        .as_deref()
+        .map(running_candidate)
+        .unwrap_or_else(|| FocusCandidate::new(window.pid));
+    candidate.pid = window.pid;
+    candidate.title = window.title;
+    candidate.bounds = Some(window.bounds);
+    candidate.layer = Some(window.layer);
+    candidate.window_id = Some(window.window_id);
+    Some(candidate)
 }
 
 fn resolve_focused_window() -> Option<ActiveWindowOut> {

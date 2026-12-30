@@ -148,15 +148,19 @@ Read the screen. Never acts.
   "max_size": [w, h] | null,         // downscaled image cap; defaults to [observe] max_size
   "format": "png" | "jpeg",          // defaults to [observe] format (png unless configured)
   "text_limit": int?,                // cap on semantics text length
-  "app": "string?"                   // walk this app's window instead of ambient frontmost
+  "app": "string?",                  // walk this app's window instead of ambient frontmost
+  "window_title": "string?",         // with app: select one window (case-insensitive title substring)
+  "window_id": u64?                  // with app: select one window by platform window id
 }
 // reply (content: one image + one JSON text block)
 {
   "ok": true,
   "monitor_id": "...", "image": {"width":..,"height":..,"scale":..,"origin_x":..,"origin_y":..},
   "active_window": {"app":"com.brave.Browser","name":"Brave Browser","pid":912,
-                    "title":"Home / X","bounds":[x,y,w,h],"layer":0,"source":"cg"},
-  "focused_window": {"app":"...","name":"...","pid":912,"title":"...","bounds":[x,y,w,h],"source":"cg"},
+                    "title":"Home / X","bounds":[x,y,w,h],"layer":0,"window_id":10,"source":"cg"},
+  "focused_window": {"app":"...","name":"...","pid":912,"title":"...","bounds":[x,y,w,h],
+                     "window_id":10,"source":"cg"},
+  "windows": [ {"title":"...","window_id":10,"bounds":[...],"source":"cg"}, ... ],   // when app is set
   "elements": [ {"ref":"e12","role":"AXButton","title":"Search","frame":[x,y,w,h],"enabled":true}, ... ],
   "focused": {"ref":"e4","role":"AXTextField","value":"", "secure": false},
   "captured_at": "rfc3339",
@@ -180,6 +184,20 @@ Rules:
 - `app` targets a named application: semantics walk that app's focused/main window (macOS by running
   bundle id / bundle path / localized name; X11 by WM_CLASS/_NET_WM_PID) and report it in `focused_window`; if no
   window matches, the reply is an error (`bad_request`), never a silent observation of another app.
+- **Windows of one app are distinct targets.** `window_id` (CGWindowID on macOS, X11 window id on
+  Linux) identifies the window; `focused_window` and `active_window` carry it when known. When `app` is
+  set, the reply includes `windows` — the normal-layer windows of that application, front-to-back
+  (`window_id`, `title`, `bounds`, `layer`). With `app`, `window_title` (case-insensitive substring)
+  and/or `window_id` select exactly one of them; zero or multiple matches are a `bad_request` listing
+  the candidates. Without a window selector an app with several windows adds
+  `degraded: ["semantics:multiple-windows"]`, and a selected window that is not the frontmost
+  layer-0 window adds `degraded: ["semantics:selected-window-not-frontmost"]`.
+- **Selected-window input guard.** An `app`-targeted (or window-selected) observe remembers its
+  `focused_window` as the expected window for later input; an observe without `app` clears it.
+  While set, pointer input is refused with `window_mismatch` when the topmost window at the target
+  point is another window, and keyboard/text input is refused when the frontmost window is another
+  window (a higher-layer transient window of the same process, e.g. a menu or popover, is allowed).
+  This is what stops input from landing in a different window of the same application.
 - Payload: clients should send `max_size` (e.g. `[1280, 800]`) and `format: "jpeg"` for full-screen
   observations; `[observe]` config can set defaults (§10).
 
@@ -197,6 +215,8 @@ Submit one action, or an ordered batch of actions. Never auto-confirms.
   "verify": true,                     // post-action landed check (§7)
   "stop_on_error": false,
   "app": "string?",                  // activate this app (bundle id / name) before the steps
+  "window_title": "string?",         // with app: activate/select this window (title substring)
+  "window_id": u64?,                 // with app: activate/select this window by platform window id
   "settle_ms": int?                  // wait before return_observation capture (default 120, max 2000)
 }
 // action types
@@ -210,8 +230,8 @@ Submit one action, or an ordered batch of actions. Never auto-confirms.
 { "type":   {"text": "string", "delay_ms": int? } }
 { "focus":   {"ref": "e12"} }
 { "press":   {"ref": "e12"} }          // accessibility "press" (preferred over click when available)
-{ "activate_app": {"bundle_id":"com.brave.Browser"} }   // or {"path":..} {"name":..} {"app":..} {"pid":..}
-{ "open_app":     {"bundle_id":"com.mjgil.terminal"} }   // or {"path":"/Applications/Terminal.app"} {"name":..} {"app":..} {"pid":..}
+{ "activate_app": {"bundle_id":"com.brave.Browser"} }   // or {"path":..} {"name":..} {"app":..} {"pid":..}; optional "window_title"/"window_id"
+{ "open_app":     {"bundle_id":"com.mjgil.terminal"} }   // or {"path":"/Applications/Terminal.app"} {"name":..} {"app":..} {"pid":..}; optional "window_title"/"window_id"
 { "wait":         {"ms": int} }                            // sleep inside the batch (≤ 2 s)
 // pt = {"x": number, "y": number, "space": "px"|"norm"} | {"ref":"e12"}
 ```
@@ -228,7 +248,7 @@ Reply:
   "active_window": {...} | null, // as §6.1 after the actions
   "settle_ms": 120,             // present when return_observation = true
   "observation": {...} | null,  // post-settle observation (active_window, focused_window, elements, image)
-  "error": null | {"code":"input_unavailable|element_changed|no_display|daemon_unavailable|timeout", "message":"..."}
+  "error": null | {"code":"input_unavailable|element_changed|window_mismatch|no_display|daemon_unavailable|timeout", "message":"..."}
 }
 ```
 
@@ -237,8 +257,12 @@ Rules:
 - Bounded call: a `update` batch of 12 steps × ≤ 2 s each ≤ 25 s, then the daemon returns partial results with remaining steps marked `{landed:false,"error":{"code":"timeout"}}`. It does **not** stop the daemon or the session.
 - If Wayland: `action` returns `input_unavailable` and does not mutate.
 - A failed step does **not** stop the batch unless the client asked `"stop_on_error": true`.
-- `activate_app` / `open_app` land when the resulting `active_window` matches the selector; they return
-  the window, so the caller can verify `active_window.app` before sending app-specific keys.
+- `activate_app` / `open_app` land when the resulting `active_window` matches the selector (including
+  `window_title` / `window_id` when given); they return the window, so the caller can verify
+  `active_window.app` / `active_window.window_id` before sending app-specific keys. With a window
+  selector the exact AX window is raised (`AXRaise`) and the reply fails with `window_mismatch`
+  (listing candidate windows) if that window cannot be made frontmost. Without one, the reply
+  reports whichever window of the app is actually frontmost.
   An application selector has `bundle_id` (preferred), `path` (the `.app` bundle on disk),
   `name`, `app` (catch-all: path, bundle id, or name), or `pid`; a window reports `app` (bundle
   id), `name`, and `path` (bundle path).
@@ -251,7 +275,14 @@ Rules:
 - `app` on the request activates that application (same selector matching) before step 0, so a single
   call can focus an app and send keys to it. A path-shaped value (`/Applications/Terminal.app`) is
   matched as a `path`, a dotted value as a `bundle_id`, anything else by name. The same
-  classification applies to `desktop_observe {"app": ...}`.
+  classification applies to `desktop_observe {"app": ...}`. Add `window_title` / `window_id` with
+  `app` to select one window of a multi-window app; they are rejected (`bad_request`) without
+  `app`. Activation sets the selected-window input guard (above) to the returned window.
+- **Window guard on input.** When a guard is set, a pointer step (`click`/`drag`/`scroll`) whose
+  target resolves to a different window fails with `window_mismatch` (the step error, `ok:true`,
+  `landed:false`), and so does a keyboard/text step (`key`/`hold`/`release`/`type`) when the
+  frontmost window is a different window. Re-select/activate the window (or observe without `app`)
+  to clear it.
 - `return_observation: true` waits `settle_ms` (default 120 ms) after the last step before capturing,
   so the returned observation reflects the repainted UI (avoids the pre-repaint frame observed with tab
   switches). `elapsed_ms` then includes the settle and capture.
@@ -545,6 +576,7 @@ entirely decided by the MCP client.
 | `accessibility_denied` | Accessibility not granted (semantics and `press` unavailable; pixel input still works) |
 | `input_unavailable` | Wayland or input device missing |
 | `element_changed` | ref's frame changed between observe and dispatch |
+| `window_mismatch` | input would reach a different window than the selected app/window target, or the selected window could not be made frontmost |
 | `timeout` | per-step or batch bound exceeded; daemon stays up |
 | `daemon_unavailable` | socket missing/dead and auto-start failed; carries the start command |
 | `bad_request` | malformed JSON |

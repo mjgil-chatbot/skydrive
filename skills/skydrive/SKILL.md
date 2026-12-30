@@ -13,8 +13,8 @@ no LLM, no speech, no network. Full contract: [`SPEC.md`](../../SPEC.md).
 
 | Tool | Purpose |
 |---|---|
-| `desktop_observe` | Fresh screenshot (image block) + accessibility element table + `focused` element + **`active_window`** (app/name/pid/title/bounds/source) + `focused_window`. `app` targets a specific application. Never acts. |
-| `desktop_act` | One action or an ordered batch (`update`, ≤ 12 steps) — mouse, keyboard, `focus`/`press` on refs, **`activate_app` / `open_app` / `wait`**. Reports `landed`, `observed_change`, per-step `elapsed_ms`, total `elapsed_ms`, `active_window`. `app` activates that app first. |
+| `desktop_observe` | Fresh screenshot (image block) + accessibility element table + `focused` element + **`active_window`** (app/name/pid/title/bounds/source) + `focused_window`. `app` targets a specific application (`window_title`/`window_id` select one window). Never acts. |
+| `desktop_act` | One action or an ordered batch (`update`, ≤ 12 steps) — mouse, keyboard, `focus`/`press` on refs, **`activate_app` / `open_app` / `wait`**. Reports `landed`, `observed_change`, per-step `elapsed_ms`, total `elapsed_ms`, `active_window`. `app` activates that app first (`window_title`/`window_id` select one window). |
 | `session_status` | Phase, capabilities, `degraded` reasons, displays, `held_inputs`, recording state. |
 | `session_stop` | Releases held keys/buttons and cancels the in-flight batch. **Never stops the daemon.** |
 | `session_resume` | Liveness probe → `{can_accept_actions}`. |
@@ -79,6 +79,51 @@ call `session_status` first; if the socket is stale the next tool call auto-star
   `focused_window`, and `degraded` in the reply; use `activate_app`/`open_app`/`app`.
 * `activate_app`/`open_app` land when the resulting `active_window` matches the selector;
   `desktop_act` also publishes `results[i].elapsed_ms` and total `elapsed_ms`.
+
+### Multi-window apps: select the window, never assume (critical)
+
+One app can have several windows (e.g. a normal Brave window and a
+`Brave (Private)` window, same pid). `app` alone is ambiguous: activating the
+app can bring a different window of that app to the front, and pointer/keyboard
+input goes to whichever window is on top at those coordinates. A pid match or
+`activate_app landed:true` does **not** prove the intended window got input.
+
+1. **List and select explicitly.** `desktop_observe {"app": "...", "window_title": "..."}`
+   (CLI: `--window-title`) or `"window_id"` (CLI: `--window-id`, from a previous
+   reply) selects one window. The reply's `windows` array lists every normal
+   window of the app (`window_id`, `title`, `bounds`); `focused_window` is the
+   selected one and carries its `window_id`. Zero or multiple matches are
+   `bad_request` with the candidate list.
+2. **Check the reply before acting.** Confirm `focused_window.window_id` /
+   `title` is what you meant, and read `degraded`:
+   * `semantics:multiple-windows` — the app has several windows and you did not
+     select one. Do not type yet; re-observe with `window_title`/`window_id`.
+   * `semantics:selected-window-not-frontmost` — the selected window is not the
+     frontmost window; input would go elsewhere until you activate it.
+3. **Activate the selected window.** `desktop_act {"app": "...", "window_title": "...", "update":[...]}`
+   (or `activate_app` / `open_app` with the same window fields) raises that
+   exact window (`AXRaise`) and verifies it is frontmost by `window_id`,
+   returning `active_window` with that `window_id`; if it cannot, the step
+   fails with `window_mismatch` listing candidates.
+4. **The guard refuses wrong-window input.** After an app/window-targeted
+   observe or act the daemon remembers the selected window. Pointer steps are
+   checked against the topmost window at the target point, keyboard/`type`
+   against the frontmost window; a different window (even the same pid) fails
+   the step with `window_mismatch` instead of landing in the wrong window.
+   Recover by re-observing/activating with the window selector. An observe
+   without `app` clears the guard.
+5. **Verify visually with OCR before typing anything that matters.** Capture
+   the frame (`observe --out /tmp/x.png` or the observation image) and read it
+   with the `rust-wasm-onnx-ocr` skill; confirm the expected title/page/text is
+   actually visible before sending text or shortcuts. Never type just because
+   an activation returned ok.
+6. **If `activate_app` popped a different window**, re-observe to learn which
+   `window_id` is really frontmost; if it is not the intended window, stop and
+   select by `window_title` / `window_id` instead of continuing to type.
+
+Window selection and the input guard are implemented on macOS (CGWindowID /
+AX windows) and the fake test backend; on X11 an `app`/window selector is
+checked against the active window only.
 
 ### Capturing tabs / switching windows (worked pattern)
 

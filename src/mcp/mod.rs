@@ -37,7 +37,9 @@ pub fn tool_definitions() -> Vec<Tool> {
             "bundle_id": {"type": "string", "description": "Preferred: selects exactly one app (e.g. com.mjgil.terminal)"},
             "name": {"type": "string"},
             "path": {"type": "string", "description": "Application bundle path (e.g. /Applications/Terminal.app)"},
-            "pid": {"type": "integer"}
+            "pid": {"type": "integer"},
+            "window_title": {"type": "string", "description": "Select one window of the app by case-insensitive title substring (use for multi-window apps)"},
+            "window_id": {"type": "integer", "description": "Select one window of the app by platform window id from an earlier observe reply"}
         }
     });
     let action = json!({
@@ -69,7 +71,9 @@ pub fn tool_definitions() -> Vec<Tool> {
             "max_size": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
             "format": {"type": "string", "enum": ["png", "jpeg"]},
             "text_limit": {"type": "integer"},
-            "app": {"type": "string", "description": "Walk this application's focused/main window instead of the ambient frontmost one (bundle id, name, or bundle path)"}
+            "app": {"type": "string", "description": "Walk this application's focused/main window instead of the ambient frontmost one (bundle id, name, or bundle path)"},
+            "window_title": {"type": "string", "description": "With app: select one window by case-insensitive title substring (use when the app has several windows). Reply lists windows and focused_window.window_id."},
+            "window_id": {"type": "integer", "description": "With app: select one window by platform window id from an earlier reply"}
         }
     });
     let act_schema = json!({
@@ -82,6 +86,8 @@ pub fn tool_definitions() -> Vec<Tool> {
             "verify": {"type": "boolean", "default": true},
             "stop_on_error": {"type": "boolean", "default": false},
             "app": {"type": "string", "description": "Activate this application (bundle id, name, or bundle path) before running the steps"},
+            "window_title": {"type": "string", "description": "With app: activate/select this window by case-insensitive title substring"},
+            "window_id": {"type": "integer", "description": "With app: activate/select this window by platform window id"},
             "settle_ms": {"type": "integer", "description": "Wait before the return_observation capture (default 120, max 2000)"}
         }
     });
@@ -96,12 +102,12 @@ pub fn tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
             TOOL_OBSERVE,
-            "Read the screen: fresh screenshot (image block) + accessibility element table + focused element + active_window/focused_window ({app,name,path,pid,title,bounds,source}; check active_window.app before app-specific keys). Never acts. Use max_size:[1280,800] and format:\"jpeg\" for small frames; app:<bundle id|name|path> targets a specific application.",
+            "Read the screen: fresh screenshot (image block) + accessibility element table + focused element + active_window/focused_window ({app,name,path,pid,title,bounds,layer,window_id,source}; check active_window.app before app-specific keys). Never acts. Use max_size:[1280,800] and format:\"jpeg\" for small frames; app:<bundle id|name|path> targets a specific application, and window_title/window_id select one window of a multi-window app (reply lists candidate windows; degraded carries semantics:multiple-windows / semantics:selected-window-not-frontmost). Input is refused with window_mismatch if it would reach a different window than the selected one.",
             schema(observe_schema),
         ),
         Tool::new(
             TOOL_ACT,
-            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element/activate_app/open_app/wait actions. Returns landed, observed_change, per-step results[].elapsed_ms, total elapsed_ms, active_window, and (with return_observation) a settle-delayed observation. app:<bundle id|name|path> activates that app first. open_app launches by bundle id (a name or path is resolved to one first).",
+            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element/activate_app/open_app/wait actions. Returns landed, observed_change, per-step results[].elapsed_ms, total elapsed_ms, active_window, and (with return_observation) a settle-delayed observation. app:<bundle id|name|path> activates that app first; add window_title/window_id to select one window of a multi-window app (raises it and verifies it is frontmost). open_app launches by bundle id (a name or path is resolved to one first). Steps fail with window_mismatch when input would reach a different window than the last app/window-targeted observe or act selected.",
             schema(act_schema),
         ),
         Tool::new(
@@ -206,7 +212,7 @@ impl ServerHandler for SkyDriveMcp {
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("skydrive", VERSION))
             .with_instructions(
-                "SkyDrive gives desktop eyes and hands: desktop_observe (screenshot + active_window + focused_window + accessibility elements), desktop_act (mouse/keyboard/element actions, activate_app/open_app/wait), session_status, session_stop, session_resume, overlay_annotate, record_start, record_stop. Coordinates: screenshot pixels (§5), normalized 0-1, or element refs from the last observe. Every observe reply includes active_window {app,name,pid,title,bounds,source}; verify its app before sending app-specific shortcuts. Prefer max_size:[1280,800] and format:\"jpeg\" for full-screen observations.",
+                "SkyDrive gives desktop eyes and hands: desktop_observe (screenshot + active_window + focused_window + accessibility elements), desktop_act (mouse/keyboard/element actions, activate_app/open_app/wait), session_status, session_stop, session_resume, overlay_annotate, record_start, record_stop. Coordinates: screenshot pixels (§5), normalized 0-1, or element refs from the last observe. Every observe reply includes active_window {app,name,pid,title,bounds,layer,window_id,source}; verify its app before sending app-specific shortcuts. Multi-window apps: select the window with window_title or window_id (reply lists windows and focused_window.window_id); input is refused with window_mismatch if it would land in a different window. Prefer max_size:[1280,800] and format:\"jpeg\" for full-screen observations.",
             )
     }
 

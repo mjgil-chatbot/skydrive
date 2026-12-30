@@ -338,6 +338,7 @@ fn x11_window_info(conn: &RustConnection, window: u32, root: u32) -> Option<Acti
         title,
         bounds: Some([x, y, geo.width as f64, geo.height as f64]),
         layer: None,
+        window_id: Some(window as u64),
         source: "x11".into(),
         mismatch: None,
     })
@@ -539,15 +540,21 @@ impl Backend for LinuxBackend {
             .flatten()
     }
 
-    fn active_window_elements_for(&self, app: Option<&str>) -> Result<Vec<RawElement>, ApiError> {
-        if let Some(wanted) = app {
-            let selector = AppSelector::from_app_string(wanted);
+    fn active_window_elements_for(
+        &self,
+        app: Option<&AppSelector>,
+    ) -> Result<Vec<RawElement>, ApiError> {
+        if let Some(selector) = app {
             match self.active_window() {
-                Some(window) if window.matches_selector(&selector) => {}
+                Some(window) if window.matches_selector(selector) => {}
                 Some(window) => {
                     return Err(ApiError::bad_request(format!(
-                        "no window for app '{wanted}' (active: app={:?} name={:?})",
-                        window.app, window.name
+                        "no window for {} (active: app={:?} name={:?} title={:?} window_id={:?})",
+                        selector.describe(),
+                        window.app,
+                        window.name,
+                        window.title,
+                        window.window_id
                     )));
                 }
                 None => return Err(ApiError::bad_request("no active window")),

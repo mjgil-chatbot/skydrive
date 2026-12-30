@@ -22,6 +22,7 @@ pub struct FocusCandidate {
     pub title: Option<String>,
     pub bounds: Option<[f64; 4]>,
     pub layer: Option<i64>,
+    pub window_id: Option<u64>,
 }
 
 impl FocusCandidate {
@@ -95,6 +96,7 @@ pub fn resolve_focus(inputs: &FocusInputs) -> Option<ActiveWindowOut> {
     let mut title = picked.title.clone();
     let mut bounds = picked.bounds.clone();
     let mut layer = picked.layer;
+    let mut window_id = picked.window_id;
     for other in [
         inputs.cg.as_ref(),
         inputs.ax.as_ref(),
@@ -124,6 +126,9 @@ pub fn resolve_focus(inputs: &FocusInputs) -> Option<ActiveWindowOut> {
         if layer.is_none() {
             layer = other.layer;
         }
+        if window_id.is_none() {
+            window_id = other.window_id;
+        }
     }
 
     Some(ActiveWindowOut {
@@ -134,6 +139,7 @@ pub fn resolve_focus(inputs: &FocusInputs) -> Option<ActiveWindowOut> {
         title,
         bounds,
         layer,
+        window_id,
         source: source.to_string(),
         mismatch: mismatch_note(inputs),
     })
@@ -152,6 +158,7 @@ mod tests {
             title: Some(title.into()),
             bounds: Some([0.0, 0.0, 100.0 * pid as f64, 50.0]),
             layer: Some(0),
+            window_id: None,
         }
     }
 
