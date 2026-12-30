@@ -80,6 +80,13 @@ call `session_status` first; if the socket is stale the next tool call auto-star
 * `activate_app`/`open_app` land when the resulting `active_window` matches the selector;
   `desktop_act` also publishes `results[i].elapsed_ms` and total `elapsed_ms`.
 
+- **Preview risky steps with `dry_run: true`.** `desktop_act {"dry_run": true, "update": [...]}`
+  resolves and validates every step (refs, `element_changed`, coordinates, chords, window guard)
+  and returns each step's `plan` and `timings_ms` without activating apps, injecting input or
+  verifying (`dry_run: true`, `landed: null`). Check the plan, then resend the same steps without
+  `dry_run`. Every step result also carries `timings_ms` (`resolve_ms`, `dispatch_ms`, `verify_ms`),
+  and `desktop_observe` returns `timings_ms` for capture/semantics/encode/ocr.
+
 ### Multi-window apps: select the window, never assume (critical)
 
 One app can have several windows (e.g. a normal Brave window and a

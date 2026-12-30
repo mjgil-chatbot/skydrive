@@ -167,6 +167,7 @@ Read the screen. Never acts.
           "lines": [ {"text":"Search", "confidence":0.98, "bbox":[0.10,0.05,0.20,0.04]}, ... ]},  // when ocr: true
   "elements": [ {"ref":"e12","role":"AXButton","title":"Search","frame":[x,y,w,h],"enabled":true}, ... ],
   "focused": {"ref":"e4","role":"AXTextField","value":"", "secure": false},
+  "timings_ms": {"capture_ms": 12, "semantics_ms": 7, "encode_ms": 3},  // performed phases only
   "captured_at": "rfc3339",
   "degraded": ["capture:accessibility-not-granted"]
 }
@@ -213,6 +214,9 @@ Rules:
   5 s for the first request after it starts), so a wedged system service cannot hang the daemon;
   if `fast` itself times out the reply is a `timeout` error. On non-macOS the reply is
   `input_unavailable`.
+- `timings_ms` reports wall-clock milliseconds for the phases that ran: `capture_ms` (backend
+  capture), `semantics_ms` (accessibility walk), `encode_ms` (image encoding), and `ocr_ms` (the
+  OCR call, when `ocr: true`). Omitted phases did not run.
 - Payload: clients should send `max_size` (e.g. `[1280, 800]`) and `format: "jpeg"` for full-screen
   observations; `[observe]` config can set defaults (§10).
 
@@ -232,6 +236,7 @@ Submit one action, or an ordered batch of actions. Never auto-confirms.
   "app": "string?",                  // activate this app (bundle id / name) before the steps
   "window_title": "string?",         // with app: activate/select this window (title substring)
   "window_id": u64?,                 // with app: activate/select this window by platform window id
+  "dry_run": false,                  // plan + validate each step; no activation, input or verify
   "settle_ms": int?                  // wait before return_observation capture (default 120, max 2000)
 }
 // action types
@@ -259,7 +264,13 @@ Reply:
   "landed": true,
   "observed_change": true,
   "elapsed_ms": 214,            // whole call: steps + verify + settle + optional observation
-  "results": [ {"step":0,"landed":true,"error":null,"elapsed_ms":189}, ... ],
+  "dry_run": true,               // present only when dry_run is true
+  "results": [
+    {"step":0,"landed":true,"error":null,"elapsed_ms":189,
+     "plan": {"action":"click","button":"left","count":1,"x":60.0,"y":35.0},  // dry_run only
+     "timings_ms": {"resolve_ms":1,"dispatch_ms":2,"verify_ms":5}},
+    ...
+  ],
   "active_window": {...} | null, // as §6.1 after the actions
   "settle_ms": 120,             // present when return_observation = true
   "observation": {...} | null,  // post-settle observation (active_window, focused_window, elements, image)
@@ -293,6 +304,17 @@ Rules:
   classification applies to `desktop_observe {"app": ...}`. Add `window_title` / `window_id` with
   `app` to select one window of a multi-window app; they are rejected (`bad_request`) without
   `app`. Activation sets the selected-window input guard (above) to the returned window.
+- **Dry run.** `dry_run: true` resolves and validates every step exactly like the live path
+  (element refs and `element_changed`, coordinates, chords, the window guard) and reports each step's
+  resolved `plan` (`action`, resolved coordinates, chord, char count, element ref/role, selector) with
+  `timings_ms.resolve_ms`; it does not call `activate_app`, inject mouse/keyboard input, change the
+  selected-window guard, invalidate the frame cache, or verify. The reply has `dry_run: true`,
+  `landed: null`, `observed_change: false`, and per-step `landed: null`; validation failures are step
+  errors exactly as in a live batch. Steps that cannot be validated without acting (`activate_app` /
+  `open_app`) plan the selector only.
+- **Timings.** Every step result carries `timings_ms` = `{resolve_ms, dispatch_ms, verify_ms}`
+  (wall-clock: target/ref/guard resolution, backend input call, post-action landed check). In a dry
+  run `dispatch_ms` and `verify_ms` are `0`.
 - **Window guard on input.** When a guard is set, a pointer step (`click`/`drag`/`scroll`) whose
   target resolves to a different window fails with `window_mismatch` (the step error, `ok:true`,
   `landed:false`), and so does a keyboard/text step (`key`/`hold`/`release`/`type`) when the

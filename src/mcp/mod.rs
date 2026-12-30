@@ -90,6 +90,7 @@ pub fn tool_definitions() -> Vec<Tool> {
             "app": {"type": "string", "description": "Activate this application (bundle id, name, or bundle path) before running the steps"},
             "window_title": {"type": "string", "description": "With app: activate/select this window by case-insensitive title substring"},
             "window_id": {"type": "integer", "description": "With app: activate/select this window by platform window id"},
+            "dry_run": {"type": "boolean", "description": "Plan and validate every step without activating apps, injecting input or verifying; results carry plan and timings_ms"},
             "settle_ms": {"type": "integer", "description": "Wait before the return_observation capture (default 120, max 2000)"}
         }
     });
@@ -109,7 +110,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             TOOL_ACT,
-            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element/activate_app/open_app/wait actions. Returns landed, observed_change, per-step results[].elapsed_ms, total elapsed_ms, active_window, and (with return_observation) a settle-delayed observation. app:<bundle id|name|path> activates that app first; add window_title/window_id to select one window of a multi-window app (raises it and verifies it is frontmost). open_app launches by bundle id (a name or path is resolved to one first). Steps fail with window_mismatch when input would reach a different window than the last app/window-targeted observe or act selected.",
+            "Submit one action or an ordered batch (<=12 steps) of mouse/keyboard/element/activate_app/open_app/wait actions. Returns landed, observed_change, per-step results[] (elapsed_ms, plan in dry_run, timings_ms), total elapsed_ms, active_window, and (with return_observation) a settle-delayed observation. app:<bundle id|name|path> activates that app first; add window_title/window_id to select one window of a multi-window app (raises it and verifies it is frontmost). open_app launches by bundle id (a name or path is resolved to one first). Steps fail with window_mismatch when input would reach a different window than the last app/window-targeted observe or act selected. dry_run:true validates and resolves every step and returns each step's plan without activating apps, injecting input or verifying.",
             schema(act_schema),
         ),
         Tool::new(

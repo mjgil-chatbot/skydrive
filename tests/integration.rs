@@ -143,6 +143,154 @@ fn act_click_ref_lands_and_events_record_it() {
 }
 
 #[test]
+fn act_dry_run_plans_steps_without_dispatching_input() {
+    let h = Harness::new();
+    let log = h.path("actions.log");
+    let h = h.with_env("SKYDRIVE_FAKE_LOG", log.to_str().unwrap());
+    h.start_daemon();
+    let obs = h.run_json(&["observe", "--json"]);
+    assert_eq!(obs["ok"], json!(true));
+    let before = std::fs::read_to_string(&log).unwrap_or_default();
+
+    let reply = h.run_json(&[
+        "act",
+        &json!({
+            "dry_run": true,
+            "update": [
+                {"click": {"target": {"ref": "e2"}}},
+                {"type": {"text": "hello"}},
+                {"key": {"chord": ["cmd", "l"]}},
+                {"press": {"ref": "e2"}}
+            ]
+        })
+        .to_string(),
+    ]);
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["dry_run"], json!(true));
+    assert_eq!(reply["landed"], Value::Null);
+    assert_eq!(reply["observed_change"], json!(false));
+    let results = reply["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    for r in results {
+        assert_eq!(r["landed"], Value::Null);
+        assert!(r["error"].is_null(), "unexpected error: {r}");
+        assert_eq!(r["timings_ms"]["dispatch_ms"], json!(0));
+        assert_eq!(r["timings_ms"]["verify_ms"], json!(0));
+        assert!(r["timings_ms"]["resolve_ms"].is_u64());
+    }
+    // e2 center in screenshot px is (60, 35).
+    assert_eq!(results[0]["plan"]["action"], json!("click"));
+    assert_eq!(results[0]["plan"]["button"], json!("left"));
+    assert_eq!(results[0]["plan"]["count"], json!(1));
+    assert_eq!(results[0]["plan"]["x"], json!(60.0));
+    assert_eq!(results[0]["plan"]["y"], json!(35.0));
+    assert_eq!(results[1]["plan"]["action"], json!("type"));
+    assert_eq!(results[1]["plan"]["chars"], json!(5));
+    assert_eq!(results[2]["plan"]["action"], json!("key"));
+    assert_eq!(results[2]["plan"]["chord"], json!(["cmd", "l"]));
+    assert_eq!(results[3]["plan"]["action"], json!("press"));
+    assert_eq!(results[3]["plan"]["ref"], json!("e2"));
+
+    let after = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(after, before, "dry_run must not dispatch input; log={after}");
+}
+
+#[test]
+fn act_dry_run_validates_refs_and_guards_without_activating_apps() {
+    let h = Harness::new();
+    let log = h.path("actions.log");
+    let h = h.with_env("SKYDRIVE_FAKE_LOG", log.to_str().unwrap());
+    h.start_daemon();
+    h.run_json(&["observe", "--json"]);
+    let before = std::fs::read_to_string(&log).unwrap_or_default();
+
+    // Unknown ref is still a step error.
+    let bad = h.run_json(&[
+        "act",
+        r#"{"dry_run":true,"update":[{"click":{"target":{"ref":"e99"}}}]}"#,
+    ]);
+    assert_eq!(bad["ok"], json!(true));
+    assert_eq!(bad["dry_run"], json!(true));
+    assert_eq!(bad["results"][0]["error"]["code"], json!("bad_request"));
+    assert!(bad["results"][0]["plan"].is_null());
+
+    // app + window selection is planned but not activated in dry-run.
+    let app = h.run_json(&[
+        "act",
+        &json!({
+            "dry_run": true,
+            "app": "com.brave.Browser",
+            "window_title": "Nope",
+            "action": {"click": {"target": {"x": 10, "y": 10}}}
+        })
+        .to_string(),
+    ]);
+    assert_eq!(app["ok"], json!(true));
+    assert_eq!(app["dry_run"], json!(true));
+    assert_eq!(app["results"][0]["plan"]["action"], json!("click"));
+    assert_eq!(app["active_window"]["app"], json!("fake.app"));
+    let after = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(after, before, "dry_run must not activate or dispatch; log={after}");
+}
+
+#[test]
+fn act_dry_run_keeps_the_window_guard_check() {
+    let h = Harness::new();
+    let normal = json!({
+        "app": "com.brave.Browser", "name": "Brave Browser", "pid": 912,
+        "title": "GitHub - Brave", "bounds": [0.0, 0.0, 1470.0, 919.0],
+        "layer": 0, "window_id": 10, "source": "cg"
+    });
+    let private = json!({
+        "app": "com.brave.Browser", "name": "Brave Browser", "pid": 912,
+        "title": "GitHub - Brave (Private)", "bounds": [900.0, 400.0, 1400.0, 900.0],
+        "layer": 0, "window_id": 11, "source": "cg"
+    });
+    let h = h.with_env("SKYDRIVE_FAKE_WINDOWS", &json!([normal, private]).to_string());
+    h.start_daemon();
+    let obs = h.run_json(&[
+        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+    ]);
+    assert_eq!(obs["focused_window"]["window_id"], json!(11));
+    let reply = h.run_json(&[
+        "act",
+        r#"{"dry_run":true,"update":[{"click":{"target":{"x":20,"y":20}}},{"key":{"chord":["cmd","l"]}}]}"#,
+    ]);
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["dry_run"], json!(true));
+    assert_eq!(reply["results"][0]["error"]["code"], json!("window_mismatch"));
+    assert_eq!(reply["results"][1]["error"]["code"], json!("window_mismatch"));
+    assert!(reply["results"][0]["plan"].is_null());
+}
+
+#[test]
+fn observe_reports_phase_timings() {
+    let h = Harness::new();
+    h.start_daemon();
+    let obs = h.run_json(&["observe", "--json"]);
+    assert_eq!(obs["ok"], json!(true));
+    let timings = &obs["timings_ms"];
+    assert!(timings["capture_ms"].is_u64(), "timings: {timings}");
+    assert!(timings["semantics_ms"].is_u64(), "timings: {timings}");
+    assert!(timings["encode_ms"].is_u64(), "timings: {timings}");
+    assert!(timings.get("ocr_ms").is_none(), "no ocr requested: {timings}");
+}
+
+#[test]
+fn act_reports_step_timings() {
+    let h = Harness::new();
+    h.start_daemon();
+    h.run_json(&["observe", "--json"]);
+    let reply = h.run_json(&["act", r#"{"click":{"target":{"ref":"e2"}}}"#]);
+    assert_eq!(reply["ok"], json!(true));
+    assert_eq!(reply["landed"], json!(true));
+    let t = &reply["results"][0]["timings_ms"];
+    assert!(t["resolve_ms"].is_u64(), "timings: {t}");
+    assert!(t["dispatch_ms"].is_u64(), "timings: {t}");
+    assert!(t["verify_ms"].is_u64(), "timings: {t}");
+}
+
+#[test]
 fn act_batch_updates_are_ordered_and_capped_at_12() {
     let h = Harness::new();
     h.start_daemon();

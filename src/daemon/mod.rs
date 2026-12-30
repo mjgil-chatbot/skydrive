@@ -536,11 +536,15 @@ impl Daemon {
         // Text-only observations (include_image=false) do not need pixels at all: skip
         // the capture so they stay fast, low-memory, and work when capture is denied.
         // OCR needs pixels even when the image itself is not returned.
+        let capture_started = Instant::now();
         let frame: Option<Frame> = if args.include_image || args.ocr {
             Some(self.backend.capture(&display, &excludes)?)
         } else {
             None
         };
+        let capture_ms = frame
+            .as_ref()
+            .map(|_| capture_started.elapsed().as_millis() as u64);
 
         let (source_frame, roi_origin) = match (args.roi, frame) {
             (Some(roi), Some(frame)) => {
@@ -615,6 +619,7 @@ impl Daemon {
             }
         };
 
+        let semantics_started = Instant::now();
         let semantics_requested = args.include_semantics && self.backend.capabilities().semantics;
         let mut semantics_error: Option<String> = None;
         let mut focused_window: Option<ActiveWindowOut> = None;
@@ -678,6 +683,11 @@ impl Daemon {
                 }
             }
         }
+        let semantics_ms = if semantics_requested {
+            Some(semantics_started.elapsed().as_millis() as u64)
+        } else {
+            None
+        };
         self.stored_elements = stored;
         let active_window = self.backend.active_window();
         // An app/window-targeted observation guards subsequent input: it may
@@ -705,6 +715,7 @@ impl Daemon {
                 )));
             }
         };
+        let encode_started = Instant::now();
         let mut image_bytes: Option<Vec<u8>> = None;
         if args.include_image {
             let source = source_frame.as_ref().ok_or_else(|| {
@@ -721,6 +732,11 @@ impl Daemon {
             };
             image_bytes = Some(bytes);
         }
+        let encode_ms = if args.include_image {
+            Some(encode_started.elapsed().as_millis() as u64)
+        } else {
+            None
+        };
         drop(downscaled);
         drop(source_frame);
 
@@ -803,6 +819,16 @@ impl Daemon {
         if let Some(ocr) = &ocr_out {
             out.insert("ocr".into(), serde_json::to_value(ocr).unwrap());
         }
+        out.insert(
+            "timings_ms".into(),
+            serde_json::to_value(ObserveTimings {
+                capture_ms,
+                semantics_ms,
+                encode_ms,
+                ocr_ms: ocr_out.as_ref().map(|o| o.elapsed_ms),
+            })
+            .unwrap(),
+        );
         out.insert("captured_at".into(), json!(captured_at));
         let mut degraded = self.degraded_list(&displays);
         if let Some(err) = &semantics_error {
@@ -908,18 +934,20 @@ impl Daemon {
         let displays = self.all_displays()?;
         let display = self.pick_display(&displays, args.monitor_id.as_deref())?;
         let batch_started = Instant::now();
-        if let Some(app) = args.app.as_deref() {
-            let selector = AppSelector::from_app_string(app)
-                .with_window(args.window_title.clone(), args.window_id);
-            let t = Instant::now();
-            let window = self.backend.activate_app(&selector)?;
-            self.window_guard = Some(window);
-            crate::log::info(format!(
-                "act: activate {:.1} ms",
-                t.elapsed().as_secs_f64() * 1000.0
-            ));
+        if !args.dry_run {
+            if let Some(app) = args.app.as_deref() {
+                let selector = AppSelector::from_app_string(app)
+                    .with_window(args.window_title.clone(), args.window_id);
+                let t = Instant::now();
+                let window = self.backend.activate_app(&selector)?;
+                self.window_guard = Some(window);
+                crate::log::info(format!(
+                    "act: activate {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+            self.backend.begin_action_frame_mark();
         }
-        self.backend.begin_action_frame_mark();
         let deadline = Instant::now() + BATCH_DEADLINE;
         let mut results: Vec<StepResult> = Vec::new();
         let mut stop = false;
@@ -934,6 +962,8 @@ impl Daemon {
                         "cancelled by session_stop",
                     )),
                     elapsed_ms: 0,
+                    plan: None,
+                    timings_ms: None,
                 });
                 continue;
             }
@@ -946,6 +976,8 @@ impl Daemon {
                         "skipped: stop_on_error",
                     )),
                     elapsed_ms: 0,
+                    plan: None,
+                    timings_ms: None,
                 });
                 continue;
             }
@@ -958,11 +990,32 @@ impl Daemon {
                         "batch time bound exceeded",
                     )),
                     elapsed_ms: 0,
+                    plan: None,
+                    timings_ms: None,
                 });
                 continue;
             }
             let step_start = Instant::now();
-            let outcome = self.exec_step(action, &display, args.verify);
+            let mut plan: Option<Value> = None;
+            let mut timings = StepTimings::default();
+            let outcome: Result<Option<bool>, ApiError> = if args.dry_run {
+                match self.plan_step(action, &display) {
+                    Ok(planned) => {
+                        plan = Some(planned);
+                        timings.resolve_ms = step_start.elapsed().as_millis() as u64;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match self.exec_step(action, &display, args.verify) {
+                    Ok((landed, measured)) => {
+                        timings = measured;
+                        Ok(landed)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
             crate::log::info(format!(
                 "act: step {} {} {:.1} ms",
                 index,
@@ -971,7 +1024,7 @@ impl Daemon {
             ));
             let elapsed_ms = step_start.elapsed().as_millis() as u64;
             let outcome = match outcome {
-                Ok(_) if step_start.elapsed() > STEP_BOUND => Err(ApiError::new(
+                Ok(_) if !args.dry_run && step_start.elapsed() > STEP_BOUND => Err(ApiError::new(
                     ErrorCode::Timeout,
                     format!("step exceeded the {} ms bound", STEP_BOUND.as_millis()),
                 )),
@@ -983,13 +1036,22 @@ impl Daemon {
                     landed,
                     error: None,
                     elapsed_ms,
+                    plan,
+                    timings_ms: Some(timings),
                 }),
                 Err(e) => {
+                    timings.resolve_ms = if timings.dispatch_ms == 0 && timings.verify_ms == 0 {
+                        elapsed_ms
+                    } else {
+                        timings.resolve_ms
+                    };
                     results.push(StepResult {
                         step: index,
                         landed: Some(false),
                         error: Some(e),
                         elapsed_ms,
+                        plan: None,
+                        timings_ms: Some(timings),
                     });
                     if args.stop_on_error {
                         stop = true;
@@ -1005,11 +1067,19 @@ impl Daemon {
 
         // The screen changed during the steps: drop the cached warm frame so a
         // post-action observation cannot return the pre-action image.
-        self.backend.invalidate_frame_cache();
+        if !args.dry_run {
+            self.backend.invalidate_frame_cache();
+        }
         let active_window = self.backend.active_window();
         let mut body = serde_json::Map::new();
-        body.insert("landed".into(), json!(landed_all));
-        body.insert("observed_change".into(), json!(any_change));
+        if args.dry_run {
+            body.insert("dry_run".into(), json!(true));
+            body.insert("landed".into(), Value::Null);
+            body.insert("observed_change".into(), json!(false));
+        } else {
+            body.insert("landed".into(), json!(landed_all));
+            body.insert("observed_change".into(), json!(any_change));
+        }
         body.insert("results".into(), serde_json::to_value(&results).unwrap());
         body.insert("error".into(), Value::Null);
         body.insert(
@@ -1162,7 +1232,11 @@ impl Daemon {
         action: &Action,
         display: &DisplayInfo,
         verify: bool,
-    ) -> Result<Option<bool>, ApiError> {
+    ) -> Result<(Option<bool>, StepTimings), ApiError> {
+        let kind = action.kind();
+        let step_started = Instant::now();
+        let dispatch_ms = std::cell::Cell::new(0u64);
+        let verify_ms = std::cell::Cell::new(0u64);
         macro_rules! verified {
             ($roi:expr, $body:expr) => {{
                 let roi: Roi = $roi;
@@ -1176,11 +1250,14 @@ impl Daemon {
                 let t1 = Instant::now();
                 $body?;
                 let body_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                dispatch_ms.set(body_ms.round() as u64);
+                let vstart = Instant::now();
                 let result = if verify {
                     self.await_landed(display, &roi, before)
                 } else {
                     Ok(None)
                 };
+                verify_ms.set(vstart.elapsed().as_millis() as u64);
                 crate::log::info(format!(
                     "act: verify before={:.1} body={:.1} after={:.1} ms",
                     before_ms,
@@ -1191,8 +1268,6 @@ impl Daemon {
             }};
         }
 
-        let kind = action.kind();
-        let step_started = Instant::now();
         let target_desc: String;
         let record_detail: Value;
 
@@ -1200,7 +1275,9 @@ impl Daemon {
             Action::Move { target } => {
                 let (px, py) = self.resolve_point(target, display)?;
                 let (gx, gy) = px_to_global_points(px, py, &display.out());
+                let dstart = Instant::now();
                 self.backend.move_pointer(gx, gy)?;
+                dispatch_ms.set(dstart.elapsed().as_millis() as u64);
                 target_desc = format!("move ({px:.0},{py:.0})");
                 record_detail = json!({"action": kind, "x": px, "y": py});
                 let landed = self
@@ -1375,7 +1452,9 @@ impl Daemon {
                 .with_window(window_title.clone(), *window_id);
                 target_desc = format!("activate_app {}", selector.describe());
                 record_detail = json!({"action": kind, "selector": selector.describe()});
+                let dstart = Instant::now();
                 let window = self.backend.activate_app(&selector)?;
+                dispatch_ms.set(dstart.elapsed().as_millis() as u64);
                 self.window_guard = Some(window.clone());
                 Ok(Some(window.matches_selector(&selector)))
             }
@@ -1398,7 +1477,9 @@ impl Daemon {
                 .with_window(window_title.clone(), *window_id);
                 target_desc = format!("open_app {}", selector.describe());
                 record_detail = json!({"action": kind, "selector": selector.describe()});
+                let dstart = Instant::now();
                 let window = self.backend.open_app(&selector)?;
+                dispatch_ms.set(dstart.elapsed().as_millis() as u64);
                 self.window_guard = Some(window.clone());
                 Ok(Some(window.matches_selector(&selector)))
             }
@@ -1456,7 +1537,141 @@ impl Daemon {
                 );
             }
         }
-        outcome
+        let total_ms = step_started.elapsed().as_millis() as u64;
+        let dispatch = dispatch_ms.get();
+        let verified_ms = verify_ms.get();
+        let timings = StepTimings {
+            resolve_ms: total_ms.saturating_sub(dispatch.saturating_add(verified_ms)),
+            dispatch_ms: dispatch,
+            verify_ms: verified_ms,
+        };
+        outcome.map(|landed| (landed, timings))
+    }
+
+    /// Dry-run counterpart of `exec_step`: resolve and validate a step exactly
+    /// like the live path (refs, guards, coordinates, chords) but touch nothing.
+    fn plan_step(&mut self, action: &Action, display: &DisplayInfo) -> Result<Value, ApiError> {
+        let kind = action.kind();
+        match action {
+            Action::Move { target } => {
+                let (px, py) = self.resolve_point(target, display)?;
+                Ok(json!({"action": kind, "x": px, "y": py}))
+            }
+            Action::Click {
+                target,
+                button,
+                count,
+            } => {
+                let (px, py) = self.resolve_point(target, display)?;
+                let (gx, gy) = px_to_global_points(px, py, &display.out());
+                self.check_pointer_guard(kind, gx, gy)?;
+                Ok(json!({
+                    "action": kind,
+                    "button": button,
+                    "count": count,
+                    "x": px,
+                    "y": py
+                }))
+            }
+            Action::Drag { from, to, button } => {
+                let (fx, fy) = self.resolve_point(from, display)?;
+                let (tx, ty) = self.resolve_point(to, display)?;
+                let (fgx, fgy) = px_to_global_points(fx, fy, &display.out());
+                self.check_pointer_guard(kind, fgx, fgy)?;
+                Ok(json!({
+                    "action": kind,
+                    "button": button,
+                    "from": [fx, fy],
+                    "to": [tx, ty]
+                }))
+            }
+            Action::Scroll { target, dx, dy } => {
+                let (px, py) = self.resolve_point(target, display)?;
+                let (gx, gy) = px_to_global_points(px, py, &display.out());
+                self.check_pointer_guard(kind, gx, gy)?;
+                Ok(json!({"action": kind, "x": px, "y": py, "dx": dx, "dy": dy}))
+            }
+            Action::Key { chord } => {
+                let parsed = parse_chord(chord)?;
+                self.check_key_guard(kind)?;
+                let _ = parsed;
+                Ok(json!({"action": kind, "chord": chord}))
+            }
+            Action::Hold { chord, duration_ms } => {
+                let parsed = parse_chord(chord)?;
+                self.check_key_guard(kind)?;
+                let _ = parsed;
+                Ok(json!({
+                    "action": kind,
+                    "chord": chord,
+                    "duration_ms": (*duration_ms).min(HOLD_MAX_MS)
+                }))
+            }
+            Action::Release { chord } => {
+                if !chord.is_empty() {
+                    let _ = parse_chord(chord)?;
+                }
+                self.check_key_guard(kind)?;
+                Ok(json!({"action": kind, "chord": chord}))
+            }
+            Action::Type { text, delay_ms } => {
+                self.check_key_guard(kind)?;
+                let chars = text.chars().count().max(1) as u64;
+                let requested = delay_ms.unwrap_or(self.cfg.input.type_delay_ms);
+                let max_delay = STEP_BOUND.as_millis() as u64 / chars;
+                let delay = requested.min(max_delay);
+                Ok(json!({
+                    "action": kind,
+                    "chars": text.chars().count(),
+                    "delay_ms": delay
+                }))
+            }
+            Action::Focus { reference } | Action::Press { reference } => {
+                let element = self.verify_ref(reference)?;
+                Ok(json!({
+                    "action": kind,
+                    "ref": reference,
+                    "role": element.role
+                }))
+            }
+            Action::ActivateApp {
+                app,
+                bundle_id,
+                name,
+                path,
+                pid,
+                window_title,
+                window_id,
+            }
+            | Action::OpenApp {
+                app,
+                bundle_id,
+                name,
+                path,
+                pid,
+                window_title,
+                window_id,
+            } => {
+                let selector = AppSelector::new(
+                    app.clone(),
+                    bundle_id.clone(),
+                    name.clone(),
+                    path.clone(),
+                    *pid,
+                )
+                .with_window(window_title.clone(), *window_id);
+                if selector.is_empty() {
+                    return Err(ApiError::bad_request(format!(
+                        "{kind} needs app, bundle_id, name, path, or pid"
+                    )));
+                }
+                Ok(json!({"action": kind, "selector": selector.describe()}))
+            }
+            Action::Wait { ms } => {
+                let bounded = (*ms).min(STEP_BOUND.as_millis() as u64);
+                Ok(json!({"action": kind, "ms": bounded}))
+            }
+        }
     }
 
     /// Fingerprint of the currently known elements' accessibility state, used as an

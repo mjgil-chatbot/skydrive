@@ -579,6 +579,11 @@ pub struct ActArgs {
     /// With `app`: select this specific window by platform window id.
     #[serde(default)]
     pub window_id: Option<u64>,
+    /// Plan and validate every step without activating apps, injecting input or
+    /// verifying (no screen change). The reply carries `dry_run: true` and each
+    /// result carries a `plan` object.
+    #[serde(default)]
+    pub dry_run: bool,
     /// Wait this long before the post-action observation (default 120 ms).
     #[serde(default)]
     pub settle_ms: Option<u64>,
@@ -687,6 +692,38 @@ pub struct StepResult {
     /// Wall time spent executing this step, including its verify window.
     #[serde(default)]
     pub elapsed_ms: u64,
+    /// Dry-run only: what the step would do after resolving refs/coords/guards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Value>,
+    /// Phase timings (resolve / dispatch / verify).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings_ms: Option<StepTimings>,
+}
+
+/// Per-step phase timings (wall-clock milliseconds). `resolve` covers target,
+/// ref and guard resolution; `dispatch` the input/backend call; `verify` the
+/// post-action landed check.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct StepTimings {
+    #[serde(default)]
+    pub resolve_ms: u64,
+    #[serde(default)]
+    pub dispatch_ms: u64,
+    #[serde(default)]
+    pub verify_ms: u64,
+}
+
+/// Per-phase timings for one observation. Phases that did not run are omitted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObserveTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantics_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_ms: Option<u64>,
 }
 
 /// One OCR text line. `bbox` is `[x, y, width, height]` normalized to the
