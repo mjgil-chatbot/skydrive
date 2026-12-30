@@ -112,11 +112,11 @@ input goes to whichever window is on top at those coordinates. A pid match or
    the step with `window_mismatch` instead of landing in the wrong window.
    Recover by re-observing/activating with the window selector. An observe
    without `app` clears the guard.
-5. **Verify visually with OCR before typing anything that matters.** Capture
-   the frame (`observe --out /tmp/x.png` or the observation image) and read it
-   with the `rust-wasm-onnx-ocr` skill; confirm the expected title/page/text is
-   actually visible before sending text or shortcuts. Never type just because
-   an activation returned ok.
+5. **OCR verification is disabled for now — do not run OCR.** Rely on the
+   reply fields: `focused_window.window_id`/`title`, the `windows` list,
+   `degraded` markers, and the `window_mismatch` guard. Only inspect the
+   observation screenshot yourself when those fields leave the target genuinely
+   ambiguous, and never type just because an activation returned ok.
 6. **If `activate_app` popped a different window**, re-observe to learn which
    `window_id` is really frontmost; if it is not the intended window, stop and
    select by `window_title` / `window_id` instead of continuing to type.
