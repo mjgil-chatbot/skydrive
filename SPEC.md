@@ -150,7 +150,9 @@ Read the screen. Never acts.
   "text_limit": int?,                // cap on semantics text length
   "app": "string?",                  // walk this app's window instead of ambient frontmost
   "window_title": "string?",         // with app: select one window (case-insensitive title substring)
-  "window_id": u64?                  // with app: select one window by platform window id
+  "window_id": u64?,                 // with app: select one window by platform window id
+  "ocr": false,                      // run native on-device OCR (macOS Vision) on the captured frame
+  "ocr_level": "accurate" | "fast"   // recognition level (default accurate; fast is the ~60-100 ms path)
 }
 // reply (content: one image + one JSON text block)
 {
@@ -161,6 +163,8 @@ Read the screen. Never acts.
   "focused_window": {"app":"...","name":"...","pid":912,"title":"...","bounds":[x,y,w,h],
                      "window_id":10,"source":"cg"},
   "windows": [ {"title":"...","window_id":10,"bounds":[...],"source":"cg"}, ... ],   // when app is set
+  "ocr": {"elapsed_ms": 64, "level": "fast",
+          "lines": [ {"text":"Search", "confidence":0.98, "bbox":[0.10,0.05,0.20,0.04]}, ... ]},  // when ocr: true
   "elements": [ {"ref":"e12","role":"AXButton","title":"Search","frame":[x,y,w,h],"enabled":true}, ... ],
   "focused": {"ref":"e4","role":"AXTextField","value":"", "secure": false},
   "captured_at": "rfc3339",
@@ -198,6 +202,17 @@ Rules:
   point is another window, and keyboard/text input is refused when the frontmost window is another
   window (a higher-layer transient window of the same process, e.g. a menu or popover, is allowed).
   This is what stops input from landing in a different window of the same application.
+- **Native OCR.** `ocr: true` runs on-device OCR (macOS Vision `VNRecognizeTextRequest`) on the
+  captured (ROI-cropped) frame, downscaled to at most 960 px on its longer side. It still captures
+  when `include_image` is false and is never part of the image. `ocr.lines` entries are
+  `{text, confidence, bbox}` with `bbox = [x, y, width, height]` normalized to the observation image
+  (origin top-left); `ocr.elapsed_ms` is the OCR call only and `ocr.level` is the level actually used
+  (`accurate` default; `fast` for lowest latency). If the accurate detector fails or does not
+  answer in time, the call falls back to `fast` (and later calls in the same daemon go straight to
+  `fast`). Vision runs in a helper subprocess that is killed if it does not answer (1.5 s warm,
+  5 s for the first request after it starts), so a wedged system service cannot hang the daemon;
+  if `fast` itself times out the reply is a `timeout` error. On non-macOS the reply is
+  `input_unavailable`.
 - Payload: clients should send `max_size` (e.g. `[1280, 800]`) and `format: "jpeg"` for full-screen
   observations; `[observe]` config can set defaults (§10).
 

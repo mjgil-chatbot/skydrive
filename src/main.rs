@@ -38,6 +38,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Hidden OCR helper worker (spawned by the daemon; not a user command)
+    #[command(name = "__ocr", hide = true)]
+    OcrWorker,
     /// Daemon lifecycle: start | stop --final | status | run | install
     Daemon {
         #[command(subcommand)]
@@ -83,6 +86,12 @@ enum Commands {
         /// With --app: select a specific window by platform window id
         #[arg(long)]
         window_id: Option<u64>,
+        /// Run on-device OCR (macOS Vision) and include recognized lines in the reply
+        #[arg(long)]
+        ocr: bool,
+        /// OCR recognition level: accurate (default) or fast
+        #[arg(long)]
+        ocr_level: Option<String>,
     },
     /// One-shot action: JSON action object or {"action":...}/{"update":[...]}
     Act {
@@ -240,6 +249,9 @@ fn main() {
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
         Commands::Daemon { cmd } => run_daemon(cmd),
+        Commands::OcrWorker => {
+            return Ok(skydrive::ocr::worker_main());
+        }
         Commands::Mcp {
             print_config,
             headless: _,
@@ -263,6 +275,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             app,
             window_title,
             window_id,
+            ocr,
+            ocr_level,
         } => {
             let mut args = ObserveArgs {
                 monitor_id: monitor,
@@ -272,6 +286,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 app,
                 window_title,
                 window_id,
+                ocr,
+                ocr_level,
                 ..ObserveArgs::default()
             };
             if let Some(raw) = roi {

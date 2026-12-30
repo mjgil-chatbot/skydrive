@@ -535,7 +535,8 @@ impl Daemon {
         };
         // Text-only observations (include_image=false) do not need pixels at all: skip
         // the capture so they stay fast, low-memory, and work when capture is denied.
-        let frame: Option<Frame> = if args.include_image {
+        // OCR needs pixels even when the image itself is not returned.
+        let frame: Option<Frame> = if args.include_image || args.ocr {
             Some(self.backend.capture(&display, &excludes)?)
         } else {
             None
@@ -569,6 +570,31 @@ impl Daemon {
             .as_ref()
             .map(|f| (f.width, f.height))
             .unwrap_or((display.width, display.height));
+        // On-device OCR of the captured frame (macOS Vision). Runs before the
+        // frame is released; bounding boxes are normalized to the image.
+        let ocr_out: Option<OcrOut> = if args.ocr {
+            let level = crate::ocr::OcrLevel::parse(args.ocr_level.as_deref())?;
+            // Vision's cost scales with the input pixel count. OCR the captured
+            // (ROI-cropped) frame at up to 960 px on its longer side; bounding
+            // boxes are normalized, so they map to any observation size.
+            const OCR_MAX_SIDE: u32 = 960;
+            let frame_for_ocr = source_frame.as_ref().ok_or_else(|| {
+                ApiError::new(ErrorCode::CaptureDenied, "capture produced no image data")
+            })?;
+            let (rgba, w, h) =
+                if frame_for_ocr.width > OCR_MAX_SIDE || frame_for_ocr.height > OCR_MAX_SIDE {
+                    frame_for_ocr.downscale(OCR_MAX_SIDE, OCR_MAX_SIDE)?
+                } else {
+                    (
+                        frame_for_ocr.to_rgba_vec()?,
+                        frame_for_ocr.width,
+                        frame_for_ocr.height,
+                    )
+                };
+            Some(crate::ocr::recognize_rgba(rgba, w, h, level)?)
+        } else {
+            None
+        };
 
         let mut elements: Vec<ElementOut> = Vec::new();
         let mut focused: Option<FocusedOut> = None;
@@ -773,6 +799,9 @@ impl Daemon {
                 "windows".into(),
                 serde_json::to_value(self.backend.app_windows(sel)).unwrap(),
             );
+        }
+        if let Some(ocr) = &ocr_out {
+            out.insert("ocr".into(), serde_json::to_value(ocr).unwrap());
         }
         out.insert("captured_at".into(), json!(captured_at));
         let mut degraded = self.degraded_list(&displays);

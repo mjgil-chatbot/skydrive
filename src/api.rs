@@ -528,6 +528,13 @@ pub struct ObserveArgs {
     /// With `app`: select a specific window by platform window id.
     #[serde(default)]
     pub window_id: Option<u64>,
+    /// Run on-device OCR (macOS Vision) on the captured frame and return the
+    /// recognized lines in `ocr`.
+    #[serde(default)]
+    pub ocr: bool,
+    /// OCR recognition level: `accurate` (default) or `fast`.
+    #[serde(default)]
+    pub ocr_level: Option<String>,
 }
 
 impl Default for ObserveArgs {
@@ -543,6 +550,8 @@ impl Default for ObserveArgs {
             app: None,
             window_title: None,
             window_id: None,
+            ocr: false,
+            ocr_level: None,
         }
     }
 }
@@ -678,6 +687,23 @@ pub struct StepResult {
     /// Wall time spent executing this step, including its verify window.
     #[serde(default)]
     pub elapsed_ms: u64,
+}
+
+/// One OCR text line. `bbox` is `[x, y, width, height]` normalized to the
+/// observation image (origin top-left).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrLine {
+    pub text: String,
+    pub confidence: f32,
+    pub bbox: [f32; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrOut {
+    pub lines: Vec<OcrLine>,
+    pub elapsed_ms: u64,
+    /// `accurate` or `fast`.
+    pub level: String,
 }
 
 /// The frontmost application window, reported with every observation and act reply.

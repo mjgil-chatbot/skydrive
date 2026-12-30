@@ -7,6 +7,7 @@ pub mod coords;
 pub mod daemon;
 pub mod image_encode;
 pub mod keys;
+pub mod ocr;
 pub mod log;
 pub mod mcp;
 pub mod paths;

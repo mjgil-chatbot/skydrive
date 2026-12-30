@@ -13,7 +13,7 @@ no LLM, no speech, no network. Full contract: [`SPEC.md`](../../SPEC.md).
 
 | Tool | Purpose |
 |---|---|
-| `desktop_observe` | Fresh screenshot (image block) + accessibility element table + `focused` element + **`active_window`** (app/name/pid/title/bounds/source) + `focused_window`. `app` targets a specific application (`window_title`/`window_id` select one window). Never acts. |
+| `desktop_observe` | Fresh screenshot (image block) + accessibility element table + `focused` element + **`active_window`** (app/name/pid/title/bounds/source) + `focused_window`. `app` targets a specific application (`window_title`/`window_id` select one window); `ocr: true` adds native Vision OCR lines. Never acts. |
 | `desktop_act` | One action or an ordered batch (`update`, ≤ 12 steps) — mouse, keyboard, `focus`/`press` on refs, **`activate_app` / `open_app` / `wait`**. Reports `landed`, `observed_change`, per-step `elapsed_ms`, total `elapsed_ms`, `active_window`. `app` activates that app first (`window_title`/`window_id` select one window). |
 | `session_status` | Phase, capabilities, `degraded` reasons, displays, `held_inputs`, recording state. |
 | `session_stop` | Releases held keys/buttons and cancels the in-flight batch. **Never stops the daemon.** |
@@ -112,11 +112,14 @@ input goes to whichever window is on top at those coordinates. A pid match or
    the step with `window_mismatch` instead of landing in the wrong window.
    Recover by re-observing/activating with the window selector. An observe
    without `app` clears the guard.
-5. **OCR verification is disabled for now — do not run OCR.** Rely on the
-   reply fields: `focused_window.window_id`/`title`, the `windows` list,
-   `degraded` markers, and the `window_mismatch` guard. Only inspect the
-   observation screenshot yourself when those fields leave the target genuinely
-   ambiguous, and never type just because an activation returned ok.
+5. **Verify with native OCR before typing anything that matters.**
+   `desktop_observe {"ocr": true}` runs on-device macOS Vision OCR on the same
+   captured frame (~60-100 ms with `"ocr_level": "fast"`, ~250-350 ms with the
+   default `"accurate"`) and returns `ocr.lines` (`text`, `confidence`, `bbox`
+   normalized to the observation image). Confirm the expected title/page/field
+   text is visible before sending text or shortcuts. Do not call the external
+   `rust-wasm-onnx-ocr` skill; never type just because an activation returned
+   ok.
 6. **If `activate_app` popped a different window**, re-observe to learn which
    `window_id` is really frontmost; if it is not the intended window, stop and
    select by `window_title` / `window_id` instead of continuing to type.

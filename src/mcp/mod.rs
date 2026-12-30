@@ -73,7 +73,9 @@ pub fn tool_definitions() -> Vec<Tool> {
             "text_limit": {"type": "integer"},
             "app": {"type": "string", "description": "Walk this application's focused/main window instead of the ambient frontmost one (bundle id, name, or bundle path)"},
             "window_title": {"type": "string", "description": "With app: select one window by case-insensitive title substring (use when the app has several windows). Reply lists windows and focused_window.window_id."},
-            "window_id": {"type": "integer", "description": "With app: select one window by platform window id from an earlier reply"}
+            "window_id": {"type": "integer", "description": "With app: select one window by platform window id from an earlier reply"},
+            "ocr": {"type": "boolean", "description": "Run native on-device OCR (macOS Vision) on the captured frame and return recognized lines in ocr.lines ({text,confidence,bbox})"},
+            "ocr_level": {"type": "string", "enum": ["accurate", "fast"], "description": "OCR recognition level (default accurate; fast is the ~60-100 ms path)"}
         }
     });
     let act_schema = json!({

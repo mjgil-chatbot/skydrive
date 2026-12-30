@@ -43,8 +43,9 @@ objc2-core-foundation = { version = "0.3", features = ["std", "CFCGTypes", "CFDi
 objc2-core-media = { version = "0.3", features = ["std", "CMSampleBuffer", "CMFormatDescription", "objc2-core-video"] }
 objc2-core-video = { version = "0.3", features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBase"] }
 dispatch2 = "0.3"
-objc2-core-graphics = { version = "0.3", features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGDirectDisplayMetal", "CGDisplayStream", "CGWindow", "CGWindowLevel", "CGSession", "CGColorSpace", "CGContext", "CGImage", "CGRenderingBufferProvider", "CGGeometry", "CGDirectPalette"] }
+objc2-core-graphics = { version = "0.3", features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGDirectDisplayMetal", "CGDisplayStream", "CGWindow", "CGWindowLevel", "CGSession", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGRenderingBufferProvider", "CGGeometry", "CGDirectPalette"] }
 objc2-foundation = { version = "0.3", features = ["std", "NSArray", "NSDictionary", "NSData", "NSString", "NSGeometry", "NSValue", "NSObject", "NSThread", "NSRunLoop", "NSDate", "NSURL", "NSBundle", "NSNotification"] }
+objc2-vision = { version = "0.3", features = ["std", "VNRecognizeTextRequest", "VNRequestHandler", "VNRequest", "VNObservation", "VNGeometry", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-screen-capture-kit = { version = "0.3", features = ["std", "SCShareableContent", "SCStream", "SCScreenshotManager", "SCError", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
