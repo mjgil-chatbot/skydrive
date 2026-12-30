@@ -47,6 +47,8 @@ pub struct FakeBackend {
     no_display: bool,
     no_capture: bool,
     slow_ms: u64,
+    blink_cursor: bool,
+    capture_calls: AtomicU64,
     displays_override: Mutex<Option<Vec<DisplayInfo>>>,
     pressed: Mutex<HashSet<u64>>,
     focused_override: Mutex<Option<u64>>,
@@ -94,6 +96,8 @@ impl FakeBackend {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0),
+            blink_cursor: env_flag("SKYDRIVE_FAKE_BLINK_CURSOR"),
+            capture_calls: AtomicU64::new(0),
             displays_override: Mutex::new(displays_override),
             pressed: Mutex::new(HashSet::new()),
             focused_override: Mutex::new(None),
@@ -424,6 +428,18 @@ impl Backend for FakeBackend {
                 // The whole frame depends on the action counter so any ROI sees a change.
                 rgba[i + 2] = ((x + y + count as u32) % 256) as u8;
                 rgba[i + 3] = 255;
+            }
+        }
+        // A blinking text cursor: toggles on every capture without an action,
+        // as a 1px-wide dark bar over 12 rows.
+        if self.blink_cursor && self.capture_calls.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+            for y in 200..212u32.min(h) {
+                if 60 < w {
+                    let i = ((y * w + 60) as usize) * 4;
+                    rgba[i] = 0;
+                    rgba[i + 1] = 0;
+                    rgba[i + 2] = 0;
+                }
             }
         }
         Ok(Frame::from_vec(w, h, rgba))

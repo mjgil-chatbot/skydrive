@@ -77,6 +77,14 @@ impl Control {
     }
 }
 
+/// Baseline of the last delivered image for one view (used by `image: "changed"`).
+struct ViewState {
+    hash: u64,
+    luma: Vec<u8>,
+    luma_w: u32,
+    luma_h: u32,
+}
+
 pub struct Daemon {
     pub backend: Box<dyn Backend>,
     pub control: Arc<Control>,
@@ -87,9 +95,9 @@ pub struct Daemon {
     pub started_instant: Instant,
     pub held: Vec<HeldChord>,
     pub stored_elements: HashMap<String, StoredElement>,
-    /// Last delivered frame hash per (monitor, crop, size, format) view key,
-    /// used by the change-gated image mode.
-    pub last_image_hashes: HashMap<String, u64>,
+    /// Last delivered frame per (monitor, crop, size, format) view key: hash and
+    /// box-averaged luma signature used by the change-gated image mode.
+    last_views: HashMap<String, ViewState>,
     /// Window selected by the last app/window-targeted observe or act. While
     /// set, pointer/keyboard input is refused with `window_mismatch` if the
     /// frontmost window at the target is a different window of the app.
@@ -125,7 +133,7 @@ impl Daemon {
             started_instant: Instant::now(),
             held: Vec::new(),
             stored_elements: HashMap::new(),
-            last_image_hashes: HashMap::new(),
+            last_views: HashMap::new(),
             window_guard: None,
             observation_counter: 0,
             recorder,
@@ -777,20 +785,40 @@ impl Daemon {
                 height: source.height,
             })
         });
+        // Tolerant change detection: compare a box-averaged luma thumbnail with
+        // the last delivered frame, so a blinking text cursor does not resend
+        // the image while real text/screen changes do.
+        let current_luma: Option<(Vec<u8>, u32, u32)> =
+            if args.include_image && image_mode == "changed" {
+                source_frame
+                    .as_ref()
+                    .and_then(|source| source.luma_signature(1024))
+            } else {
+                None
+            };
         let encode_started = Instant::now();
         let mut image_bytes: Option<Vec<u8>> = None;
         let mut image_unchanged = false;
+        let mut report_hash = frame_hash;
         if args.include_image {
             let gate_key = format!(
                 "{}|{:?}|{:?}|{}|{:?}",
                 display.monitor_id, roi_origin, source_dims, format_name, effective_max_size
             );
-            let unchanged = image_mode == "changed"
-                && frame_hash.is_some()
-                && self.last_image_hashes.get(&gate_key) == frame_hash.as_ref();
-            if unchanged {
-                image_unchanged = true;
-            } else {
+            if image_mode == "changed" {
+                if let (Some(_), Some((luma, lw, lh))) = (frame_hash, &current_luma) {
+                    if let Some(prev) = self.last_views.get(&gate_key) {
+                        if prev.luma_w == *lw
+                            && prev.luma_h == *lh
+                            && !crate::platform::is_significant_change(&prev.luma, luma, *lw, *lh)
+                        {
+                            image_unchanged = true;
+                            report_hash = Some(prev.hash);
+                        }
+                    }
+                }
+            }
+            if !image_unchanged {
                 let source = source_frame.as_ref().ok_or_else(|| {
                     ApiError::new(ErrorCode::CaptureDenied, "capture produced no image data")
                 })?;
@@ -803,8 +831,21 @@ impl Daemon {
                 } else {
                     crate::image_encode::encode_frame(source, format_name)?
                 };
-                if let Some(hash) = frame_hash {
-                    self.last_image_hashes.insert(gate_key, hash);
+                if image_mode == "changed" {
+                    if let (Some(hash), Some((luma, lw, lh))) = (frame_hash, current_luma.clone()) {
+                        if self.last_views.len() >= 32 && !self.last_views.contains_key(&gate_key) {
+                            self.last_views.clear();
+                        }
+                        self.last_views.insert(
+                            gate_key,
+                            ViewState {
+                                hash,
+                                luma,
+                                luma_w: lw,
+                                luma_h: lh,
+                            },
+                        );
+                    }
                 }
                 image_bytes = Some(bytes);
             }
@@ -896,7 +937,7 @@ impl Daemon {
         if let Some(ocr) = &ocr_out {
             out.insert("ocr".into(), serde_json::to_value(ocr).unwrap());
         }
-        if let Some(hash) = frame_hash {
+        if let Some(hash) = report_hash {
             out.insert("frame_hash".into(), json!(format!("{hash:016x}")));
         }
         if args.include_image && image_mode == "changed" {

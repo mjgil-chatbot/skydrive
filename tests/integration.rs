@@ -1626,6 +1626,36 @@ fn observe_change_gate_omits_unchanged_image() {
 }
 
 #[test]
+fn observe_change_gate_ignores_blinking_cursor_but_sees_text_change() {
+    let h = Harness::new().with_env("SKYDRIVE_FAKE_BLINK_CURSOR", "1");
+    h.start_daemon();
+    let first = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert_eq!(first["ok"], json!(true));
+    assert!(first["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(first["image_unchanged"], json!(false));
+    let hash1 = first["frame_hash"].as_str().unwrap().to_string();
+
+    // The cursor blinks off: a tiny change must not resend the image.
+    let second = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert_eq!(second["bytes"], json!(0), "cursor blink must not resend: {second}");
+    assert_eq!(second["image_unchanged"], json!(true));
+    assert_eq!(second["frame_hash"], json!(hash1));
+
+    // It blinks back on: still the same view.
+    let third = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert_eq!(third["bytes"], json!(0), "cursor blink must not resend: {third}");
+    assert_eq!(third["image_unchanged"], json!(true));
+
+    // New content (a real screen change) does resend the image.
+    let click = h.run_json(&["act", r#"{"click":{"target":{"ref":"e2"}},"verify":false}"#]);
+    assert_eq!(click["results"][0]["error"], Value::Null);
+    let fourth = h.run_json(&["observe", "--json", "--image", "changed"]);
+    assert!(fourth["bytes"].as_u64().unwrap() > 0, "real change must resend: {fourth}");
+    assert_eq!(fourth["image_unchanged"], json!(false));
+    assert_ne!(fourth["frame_hash"], json!(hash1));
+}
+
+#[test]
 fn observe_image_modes_keep_default_compatible() {
     let h = Harness::new();
     h.start_daemon();

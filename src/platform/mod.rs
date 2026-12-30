@@ -245,6 +245,111 @@ impl Frame {
         }
     }
 
+    /// Box-averaged luma thumbnail used for tolerant change detection.
+    ///
+    /// Returns `(luma, width, height)` with the longer side at most `max_side`.
+    /// Averages each target cell over the source pixels that map to it, so a
+    /// 1-2 px caret is diluted while a real text/glyph change stays visible.
+    pub fn luma_signature(&self, max_side: u32) -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 || max_side == 0 {
+            return None;
+        }
+        let (tw, th) = crate::coords::fit_size(w, h, max_side, max_side);
+        if tw == 0 || th == 0 {
+            return None;
+        }
+        let tw_usize = tw as usize;
+        let th_usize = th as usize;
+        let xmap: Vec<usize> = (0..w as usize)
+            .map(|x| (x * tw_usize) / w as usize)
+            .collect();
+        let mut xcounts = vec![0u32; tw_usize];
+        for &tx in &xmap {
+            xcounts[tx] += 1;
+        }
+        let mut ycounts = vec![0u32; th_usize];
+        for y in 0..h as usize {
+            ycounts[(y * th_usize) / h as usize] += 1;
+        }
+        let mut sums = vec![0u32; tw_usize * th_usize];
+
+        fn accumulate_row(
+            sums: &mut [u32],
+            tw: usize,
+            ty: usize,
+            xmap: &[usize],
+            src: &[u8],
+            bgra: bool,
+        ) {
+            let row = &mut sums[ty * tw..(ty + 1) * tw];
+            for (x, &tx) in xmap.iter().enumerate() {
+                let i = x * 4;
+                if i + 2 >= src.len() {
+                    break;
+                }
+                let (r, g, b) = if bgra {
+                    (src[i + 2], src[i + 1], src[i])
+                } else {
+                    (src[i], src[i + 1], src[i + 2])
+                };
+                let luma = (77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8;
+                row[tx] += luma;
+            }
+        }
+
+        let row_len = w as usize * 4;
+        match &self.pixels {
+            FramePixels::Rgba(buf) => {
+                for y in 0..h as usize {
+                    let ty = (y * th_usize) / h as usize;
+                    accumulate_row(
+                        &mut sums,
+                        tw_usize,
+                        ty,
+                        &xmap,
+                        &buf[y * row_len..(y + 1) * row_len],
+                        false,
+                    );
+                }
+            }
+            FramePixels::Bgra(source) => {
+                let mut failed = false;
+                let result = source.with_bgra(&mut |data, row_bytes| {
+                    if row_bytes < row_len || data.len() < row_bytes * h as usize {
+                        failed = true;
+                        return;
+                    }
+                    for y in 0..h as usize {
+                        let ty = (y * th_usize) / h as usize;
+                        accumulate_row(
+                            &mut sums,
+                            tw_usize,
+                            ty,
+                            &xmap,
+                            &data[y * row_bytes..y * row_bytes + row_len],
+                            true,
+                        );
+                    }
+                });
+                if failed || result.is_err() {
+                    return None;
+                }
+            }
+        }
+
+        let mut out = vec![0u8; tw_usize * th_usize];
+        for ty in 0..th_usize {
+            for tx in 0..tw_usize {
+                let count = xcounts[tx] * ycounts[ty];
+                if count > 0 {
+                    out[ty * tw_usize + tx] = (sums[ty * tw_usize + tx] / count) as u8;
+                }
+            }
+        }
+        Some((out, tw, th))
+    }
+
     /// Hash of an ROI's RGBA-equivalent bytes (used by the post-action verifier).
     ///
     /// Reads only the ROI rows and streams them through the hasher; a
@@ -284,6 +389,34 @@ impl Frame {
             }
         }
     }
+}
+
+/// Per-pixel luma delta that counts as a change.
+pub const CHANGE_LUMA_DELTA: i32 = 20;
+/// Minimum changed signature pixels before a frame is considered different;
+/// smaller diffs (a blinking text cursor, a spinner tick) are ignored.
+pub const CHANGE_MIN_PIXELS: usize = 24;
+/// Also require at least this fraction (1/20000) of signature pixels.
+pub const CHANGE_FRACTION_DIVISOR: usize = 20_000;
+
+/// True when the two luma signatures differ enough to count as a new screen
+/// (not a blinking text cursor or similar tiny redraw).
+pub fn is_significant_change(prev: &[u8], cur: &[u8], width: u32, height: u32) -> bool {
+    let total = width as usize * height as usize;
+    if total == 0 || prev.len() != total || cur.len() != total {
+        return true;
+    }
+    let min_changed = (total / CHANGE_FRACTION_DIVISOR).max(CHANGE_MIN_PIXELS);
+    let mut changed = 0usize;
+    for (a, b) in prev.iter().zip(cur.iter()) {
+        if (*a as i32 - *b as i32).abs() > CHANGE_LUMA_DELTA {
+            changed += 1;
+            if changed >= min_changed {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -519,6 +652,54 @@ mod tests {
         let (full, w, h) = bgra.downscale(200, 200).unwrap();
         assert_eq!((w, h), (40, 30));
         assert_eq!(full, reference.to_rgba_vec().unwrap());
+    }
+
+    fn white_frame_with(w: u32, h: u32, rects: &[(u32, u32, u32, u32)]) -> Frame {
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for &(rx, ry, rw, rh) in rects {
+            for y in ry..(ry + rh).min(h) {
+                for x in rx..(rx + rw).min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i] = 0;
+                    rgba[i + 1] = 0;
+                    rgba[i + 2] = 0;
+                }
+            }
+        }
+        Frame::from_vec(w, h, rgba)
+    }
+
+    #[test]
+    fn luma_signature_ignores_cursor_blink_but_sees_text() {
+        let base = white_frame_with(800, 600, &[]);
+        let cursor = white_frame_with(800, 600, &[(60, 200, 1, 12)]);
+        let text = white_frame_with(800, 600, &[(100, 100, 10, 16)]);
+        let (b, w, h) = base.luma_signature(1024).unwrap();
+        let (c, cw, ch) = cursor.luma_signature(1024).unwrap();
+        let (t, tw, th) = text.luma_signature(1024).unwrap();
+        assert_eq!((w, h), (800, 600));
+        assert_eq!((cw, ch), (800, 600));
+        assert_eq!((tw, th), (800, 600));
+        assert!(
+            !is_significant_change(&b, &c, w, h),
+            "a 1x12 cursor blink must be ignored"
+        );
+        assert!(
+            is_significant_change(&b, &t, w, h),
+            "a 10x16 text change must be significant"
+        );
+        // Cursor toggling back off compares equal to the delivered baseline.
+        assert!(!is_significant_change(&c, &b, w, h));
+    }
+
+    #[test]
+    fn luma_signature_averages_when_downscaling() {
+        let frame = white_frame_with(40, 30, &[(10, 10, 8, 8)]);
+        let (sig, w, h) = frame.luma_signature(20).unwrap();
+        assert_eq!((w, h), (20, 15));
+        assert_eq!(sig.len(), 300);
+        assert!(sig.iter().any(|&v| v < 50), "black block stays dark");
+        assert!(sig.iter().any(|&v| v > 200), "white area stays light");
     }
 
     #[test]

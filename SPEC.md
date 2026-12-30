@@ -218,11 +218,15 @@ Rules:
   5 s for the first request after it starts), so a wedged system service cannot hang the daemon;
   if `fast` itself times out the reply is a `timeout` error. On non-macOS the reply is
   `input_unavailable`.
-- **Change-gated image.** `image: "changed"` compares the captured frame's `frame_hash` with the
-  previous observation of the same view (monitor, crop, size, format). When identical, the reply
-  omits `image_b64`/`image_mime` (encoding is skipped, `bytes: 0`) and sets `image_unchanged: true`;
-  the metadata (`image`), `elements`, OCR and timings are still returned. The default `"always"`
-  sends the image every time (unchanged behaviour); `include_image: false` skips capture entirely.
+- **Change-gated image.** `image: "changed"` compares the captured frame with the last delivered
+  frame of the same view (monitor, crop, size, format) using a box-averaged luma thumbnail (longer
+  side ≤ 1024). A change counts only when at least `max(24, pixels/20000)` thumbnail pixels differ by
+  more than 20 luma levels, so a blinking text cursor (or similar tiny redraw) is ignored while new
+  text or other real screen content is reported. When unchanged the reply omits
+  `image_b64`/`image_mime` (encoding is skipped, `bytes: 0`), sets `image_unchanged: true`, and
+  reports the last delivered `frame_hash`; the metadata (`image`), `elements`, OCR and timings are
+  still returned. The default `"always"` sends the image every time (unchanged behaviour);
+  `include_image: false` skips capture entirely.
 - **Window-scoped image.** `crop_to_window: true` (requires `app`; cannot be combined with `roi`)
   crops the returned frame to the selected window's bounds, clipped to the monitor, and reports the
   crop offset in `image.roi_origin`. Element frames and coordinate targets remain in monitor

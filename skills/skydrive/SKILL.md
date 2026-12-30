@@ -87,10 +87,11 @@ call `session_status` first; if the socket is stale the next tool call auto-star
   `dry_run`. Every step result also carries `timings_ms` (`resolve_ms`, `dispatch_ms`, `verify_ms`),
   and `desktop_observe` returns `timings_ms` for capture/semantics/encode/ocr.
 
-- **Send images only when needed.** `desktop_observe {"image": "changed"}` compares `frame_hash`
-  with the previous observation of the same view and omits `image_b64` (`image_unchanged: true`,
-  `bytes: 0`) when nothing changed — use it in observe→act loops so the model reuses the frame it
-  already has. With `app` + `window_title`, `crop_to_window: true` crops the image to that window
+- **Send images only when needed.** `desktop_observe {"image": "changed"}` compares the frame with
+  the previous observation of the same view (tolerant luma diff: a blinking text cursor is ignored,
+  new text or real screen changes resend) and omits `image_b64` (`image_unchanged: true`,
+  `bytes: 0`) when unchanged — use it in observe→act loops so the model reuses the frame it already
+  has. With `app` + `window_title`, `crop_to_window: true` crops the image to that window
   (offset in `image.roi_origin`). For text-only steps use `include_image: false` (no capture) or
   `ocr: true`.
 
