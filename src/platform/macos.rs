@@ -547,8 +547,7 @@ impl Backend for MacBackend {
         // target is the app's frontmost window.
         let candidates: Vec<CgWindow> = cg_windows_for_pid(pid_u32);
         let target: Option<CgWindow> = if selector.selects_window() {
-            let marked: Vec<ActiveWindowOut> =
-                candidates.iter().map(cg_window_active).collect();
+            let marked: Vec<ActiveWindowOut> = candidates.iter().map(cg_window_active).collect();
             let matched: Vec<&ActiveWindowOut> = marked
                 .iter()
                 .filter(|w| w.matches_selector(selector))
@@ -563,10 +562,7 @@ impl Backend for MacBackend {
                 }
                 1 => {
                     let id = matched[0].window_id;
-                    candidates
-                        .iter()
-                        .find(|w| Some(w.window_id) == id)
-                        .cloned()
+                    candidates.iter().find(|w| Some(w.window_id) == id).cloned()
                 }
                 _ => {
                     let matched_owned: Vec<ActiveWindowOut> =
@@ -657,10 +653,8 @@ impl Backend for MacBackend {
                     .unwrap_or_else(|| "none".into());
                 return match &target {
                     Some(t) => {
-                        let all: Vec<ActiveWindowOut> = candidates
-                            .iter()
-                            .map(cg_window_active)
-                            .collect();
+                        let all: Vec<ActiveWindowOut> =
+                            candidates.iter().map(cg_window_active).collect();
                         Err(ApiError::new(
                             ErrorCode::WindowMismatch,
                             format!(

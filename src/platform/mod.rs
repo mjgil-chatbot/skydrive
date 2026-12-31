@@ -493,7 +493,10 @@ pub trait Backend: Send {
     }
     /// Elements of the active window; when `app` is set, walk the selected
     /// application window instead of relying on ambient frontmost state.
-    fn active_window_elements_for(&self, app: Option<&AppSelector>) -> Result<Vec<RawElement>, ApiError> {
+    fn active_window_elements_for(
+        &self,
+        app: Option<&AppSelector>,
+    ) -> Result<Vec<RawElement>, ApiError> {
         if app.is_some() {
             return Err(ApiError::new(
                 ErrorCode::InputUnavailable,

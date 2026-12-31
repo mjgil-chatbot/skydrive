@@ -137,10 +137,9 @@ impl FakeBackend {
         let mut out: Vec<ActiveWindowOut> = Vec::new();
         let push = |out: &mut Vec<ActiveWindowOut>, w: ActiveWindowOut| {
             if let Some(id) = w.window_id {
-                if out
-                    .iter()
-                    .any(|have| have.window_id == Some(id) && have.pid == w.pid && have.title == w.title)
-                {
+                if out.iter().any(|have| {
+                    have.window_id == Some(id) && have.pid == w.pid && have.title == w.title
+                }) {
                     return;
                 }
             }

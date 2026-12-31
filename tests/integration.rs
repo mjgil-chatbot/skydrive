@@ -192,7 +192,10 @@ fn act_dry_run_plans_steps_without_dispatching_input() {
     assert_eq!(results[3]["plan"]["ref"], json!("e2"));
 
     let after = std::fs::read_to_string(&log).unwrap_or_default();
-    assert_eq!(after, before, "dry_run must not dispatch input; log={after}");
+    assert_eq!(
+        after, before,
+        "dry_run must not dispatch input; log={after}"
+    );
 }
 
 #[test]
@@ -230,7 +233,10 @@ fn act_dry_run_validates_refs_and_guards_without_activating_apps() {
     assert_eq!(app["results"][0]["plan"]["action"], json!("click"));
     assert_eq!(app["active_window"]["app"], json!("fake.app"));
     let after = std::fs::read_to_string(&log).unwrap_or_default();
-    assert_eq!(after, before, "dry_run must not activate or dispatch; log={after}");
+    assert_eq!(
+        after, before,
+        "dry_run must not activate or dispatch; log={after}"
+    );
 }
 
 #[test]
@@ -246,10 +252,18 @@ fn act_dry_run_keeps_the_window_guard_check() {
         "title": "GitHub - Brave (Private)", "bounds": [900.0, 400.0, 1400.0, 900.0],
         "layer": 0, "window_id": 11, "source": "cg"
     });
-    let h = h.with_env("SKYDRIVE_FAKE_WINDOWS", &json!([normal, private]).to_string());
+    let h = h.with_env(
+        "SKYDRIVE_FAKE_WINDOWS",
+        &json!([normal, private]).to_string(),
+    );
     h.start_daemon();
     let obs = h.run_json(&[
-        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+        "observe",
+        "--json",
+        "--app",
+        "com.brave.Browser",
+        "--window-title",
+        "Private",
     ]);
     assert_eq!(obs["focused_window"]["window_id"], json!(11));
     let reply = h.run_json(&[
@@ -258,8 +272,14 @@ fn act_dry_run_keeps_the_window_guard_check() {
     ]);
     assert_eq!(reply["ok"], json!(true));
     assert_eq!(reply["dry_run"], json!(true));
-    assert_eq!(reply["results"][0]["error"]["code"], json!("window_mismatch"));
-    assert_eq!(reply["results"][1]["error"]["code"], json!("window_mismatch"));
+    assert_eq!(
+        reply["results"][0]["error"]["code"],
+        json!("window_mismatch")
+    );
+    assert_eq!(
+        reply["results"][1]["error"]["code"],
+        json!("window_mismatch")
+    );
     assert!(reply["results"][0]["plan"].is_null());
 }
 
@@ -273,7 +293,10 @@ fn observe_reports_phase_timings() {
     assert!(timings["capture_ms"].is_u64(), "timings: {timings}");
     assert!(timings["semantics_ms"].is_u64(), "timings: {timings}");
     assert!(timings["encode_ms"].is_u64(), "timings: {timings}");
-    assert!(timings.get("ocr_ms").is_none(), "no ocr requested: {timings}");
+    assert!(
+        timings.get("ocr_ms").is_none(),
+        "no ocr requested: {timings}"
+    );
 }
 
 #[test]
@@ -1637,20 +1660,31 @@ fn observe_change_gate_ignores_blinking_cursor_but_sees_text_change() {
 
     // The cursor blinks off: a tiny change must not resend the image.
     let second = h.run_json(&["observe", "--json", "--image", "changed"]);
-    assert_eq!(second["bytes"], json!(0), "cursor blink must not resend: {second}");
+    assert_eq!(
+        second["bytes"],
+        json!(0),
+        "cursor blink must not resend: {second}"
+    );
     assert_eq!(second["image_unchanged"], json!(true));
     assert_eq!(second["frame_hash"], json!(hash1));
 
     // It blinks back on: still the same view.
     let third = h.run_json(&["observe", "--json", "--image", "changed"]);
-    assert_eq!(third["bytes"], json!(0), "cursor blink must not resend: {third}");
+    assert_eq!(
+        third["bytes"],
+        json!(0),
+        "cursor blink must not resend: {third}"
+    );
     assert_eq!(third["image_unchanged"], json!(true));
 
     // New content (a real screen change) does resend the image.
     let click = h.run_json(&["act", r#"{"click":{"target":{"ref":"e2"}},"verify":false}"#]);
     assert_eq!(click["results"][0]["error"], Value::Null);
     let fourth = h.run_json(&["observe", "--json", "--image", "changed"]);
-    assert!(fourth["bytes"].as_u64().unwrap() > 0, "real change must resend: {fourth}");
+    assert!(
+        fourth["bytes"].as_u64().unwrap() > 0,
+        "real change must resend: {fourth}"
+    );
     assert_eq!(fourth["image_unchanged"], json!(false));
     assert_ne!(fourth["frame_hash"], json!(hash1));
 }
@@ -1660,7 +1694,10 @@ fn observe_image_modes_keep_default_compatible() {
     let h = Harness::new();
     h.start_daemon();
     // Default and "always" send the image every time.
-    for args in [vec!["observe", "--json"], vec!["observe", "--json", "--image", "always"]] {
+    for args in [
+        vec!["observe", "--json"],
+        vec!["observe", "--json", "--image", "always"],
+    ] {
         let a = h.run_json(&args);
         let b = h.run_json(&args);
         assert!(a["bytes"].as_u64().unwrap() > 0, "first: {a}");
@@ -1689,7 +1726,12 @@ fn observe_crop_to_window_returns_window_crop() {
     h.start_daemon();
 
     let cropped = h.run_json(&[
-        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+        "observe",
+        "--json",
+        "--app",
+        "com.brave.Browser",
+        "--window-title",
+        "Private",
         "--crop-to-window",
     ]);
     assert_eq!(cropped["ok"], json!(true), "reply: {cropped}");
@@ -1700,7 +1742,12 @@ fn observe_crop_to_window_returns_window_crop() {
     assert!(!cropped["elements"].as_array().unwrap().is_empty());
 
     let full = h.run_json(&[
-        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
+        "observe",
+        "--json",
+        "--app",
+        "com.brave.Browser",
+        "--window-title",
+        "Private",
     ]);
     assert_eq!(full["image"]["width"], json!(800));
     assert_eq!(full["image"]["height"], json!(600));
@@ -1710,8 +1757,15 @@ fn observe_crop_to_window_returns_window_crop() {
     assert_eq!(no_app["error"]["code"], json!("bad_request"));
 
     let both = h.run_json(&[
-        "observe", "--json", "--app", "com.brave.Browser", "--window-title", "Private",
-        "--crop-to-window", "--roi", "0,0,100,100",
+        "observe",
+        "--json",
+        "--app",
+        "com.brave.Browser",
+        "--window-title",
+        "Private",
+        "--crop-to-window",
+        "--roi",
+        "0,0,100,100",
     ]);
     assert_eq!(both["ok"], json!(false));
     assert_eq!(both["error"]["code"], json!("bad_request"));
@@ -1770,7 +1824,10 @@ fn observe_window_selector_and_guard_refuse_input_to_another_window() {
         "window_id": 11,
         "source": "cg"
     });
-    let h = h.with_env("SKYDRIVE_FAKE_WINDOWS", &json!([normal, private]).to_string());
+    let h = h.with_env(
+        "SKYDRIVE_FAKE_WINDOWS",
+        &json!([normal, private]).to_string(),
+    );
     h.start_daemon();
 
     // App-only observe lists both windows and flags the ambiguity.
@@ -1796,7 +1853,10 @@ fn observe_window_selector_and_guard_refuse_input_to_another_window() {
     ]);
     assert_eq!(obs["ok"], json!(true));
     assert_eq!(obs["focused_window"]["window_id"], json!(11));
-    assert_eq!(obs["focused_window"]["title"], json!("GitHub - Brave (Private)"));
+    assert_eq!(
+        obs["focused_window"]["title"],
+        json!("GitHub - Brave (Private)")
+    );
     assert_eq!(obs["active_window"]["window_id"], json!(10));
     let degraded = obs["degraded"].as_array().unwrap();
     assert!(
@@ -1816,7 +1876,10 @@ fn observe_window_selector_and_guard_refuse_input_to_another_window() {
         "act",
         r#"{"action":{"click":{"target":{"x":20,"y":20}}},"verify":false}"#,
     ]);
-    assert_eq!(click["results"][0]["error"]["code"], json!("window_mismatch"));
+    assert_eq!(
+        click["results"][0]["error"]["code"],
+        json!("window_mismatch")
+    );
 
     // Activating app + window_title raises the selected window; input succeeds.
     let act = h.run_json(&[

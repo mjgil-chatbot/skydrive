@@ -354,11 +354,7 @@ impl AppSelector {
     }
 
     /// Return this selector with an explicit window filter attached.
-    pub fn with_window(
-        mut self,
-        window_title: Option<String>,
-        window_id: Option<u64>,
-    ) -> Self {
+    pub fn with_window(mut self, window_title: Option<String>, window_id: Option<u64>) -> Self {
         self.window_title = window_title;
         self.window_id = window_id;
         self

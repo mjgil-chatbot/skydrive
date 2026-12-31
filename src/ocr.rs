@@ -109,9 +109,9 @@ pub fn worker_main() -> i32 {
                     if reader.read_exact(&mut pixels).is_err() {
                         return 1;
                     }
-                    match OcrLevel::parse(Some(&req.level)).and_then(|level| {
-                        recognize_direct(&pixels, req.width, req.height, level)
-                    }) {
+                    match OcrLevel::parse(Some(&req.level))
+                        .and_then(|level| recognize_direct(&pixels, req.width, req.height, level))
+                    {
                         Ok(out) => WorkerReply {
                             ok: true,
                             out: Some(out),
@@ -198,9 +198,10 @@ mod worker {
                     format!("could not start the OCR worker: {e}"),
                 )
             })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            ApiError::new(ErrorCode::InputUnavailable, "OCR worker has no stdin")
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ApiError::new(ErrorCode::InputUnavailable, "OCR worker has no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| {
             ApiError::new(ErrorCode::InputUnavailable, "OCR worker has no stdout")
         })?;
@@ -298,10 +299,7 @@ mod worker {
                                     )
                                 }),
                                 Ok(reply) => Err(reply.error.unwrap_or_else(|| {
-                                    ApiError::new(
-                                        ErrorCode::InputUnavailable,
-                                        "OCR worker failed",
-                                    )
+                                    ApiError::new(ErrorCode::InputUnavailable, "OCR worker failed")
                                 })),
                                 Err(e) => Err(ApiError::new(
                                     ErrorCode::InputUnavailable,
@@ -316,10 +314,7 @@ mod worker {
         // A timeout or broken pipe leaves the child unusable: kill it so the
         // next request starts clean (a hung Vision call cannot block us).
         if let Err(err) = &result {
-            if matches!(
-                err.code,
-                ErrorCode::Timeout | ErrorCode::InputUnavailable
-            ) {
+            if matches!(err.code, ErrorCode::Timeout | ErrorCode::InputUnavailable) {
                 dispose(&mut slot);
             }
         }
@@ -355,15 +350,13 @@ mod mac {
 
     use objc2::AllocAnyThread;
     use objc2::rc::Retained;
-    use objc2_core_graphics::{
-        CGDataProvider, CGImage, CGImageAlphaInfo, CGBitmapInfo,
-    };
+    use objc2_core_foundation::CGRect;
+    use objc2_core_graphics::{CGBitmapInfo, CGDataProvider, CGImage, CGImageAlphaInfo};
     use objc2_foundation::{NSArray, NSDictionary, NSString};
     use objc2_vision::{
         VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRecognizedText,
         VNRecognizedTextObservation, VNRequest, VNRequestTextRecognitionLevel,
     };
-    use objc2_core_foundation::CGRect;
 
     use super::OcrLevel;
     use crate::api::{ApiError, ErrorCode, OcrLine, OcrOut};
@@ -497,7 +490,10 @@ mod tests {
     #[test]
     fn ocr_level_parses_names() {
         assert_eq!(OcrLevel::parse(None).unwrap(), OcrLevel::Accurate);
-        assert_eq!(OcrLevel::parse(Some("accurate")).unwrap(), OcrLevel::Accurate);
+        assert_eq!(
+            OcrLevel::parse(Some("accurate")).unwrap(),
+            OcrLevel::Accurate
+        );
         assert_eq!(OcrLevel::parse(Some("fast")).unwrap(), OcrLevel::Fast);
         assert!(OcrLevel::parse(Some("bogus")).is_err());
     }

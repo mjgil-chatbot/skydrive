@@ -547,9 +547,7 @@ impl Daemon {
             ),
             None => {
                 if args.window_title.is_some() || args.window_id.is_some() {
-                    return Err(ApiError::bad_request(
-                        "window_title/window_id require app",
-                    ));
+                    return Err(ApiError::bad_request("window_title/window_id require app"));
                 }
                 None
             }
@@ -1050,9 +1048,7 @@ impl Daemon {
         }
 
         if (args.window_title.is_some() || args.window_id.is_some()) && args.app.is_none() {
-            return Err(ApiError::bad_request(
-                "window_title/window_id require app",
-            ));
+            return Err(ApiError::bad_request("window_title/window_id require app"));
         }
         self.control.reset();
         let displays = self.all_displays()?;
@@ -2232,8 +2228,14 @@ fn window_mismatch_error(
         ErrorCode::WindowMismatch,
         format!(
             "refusing {kind}: input would reach app={:?} name={:?} title={:?} window_id={:?}, but the selected window is app={:?} name={:?} title={:?} window_id={:?}; re-observe with app + window_title/window_id and activate that window first",
-            actual.app, actual.name, actual.title, actual.window_id,
-            expected.app, expected.name, expected.title, expected.window_id
+            actual.app,
+            actual.name,
+            actual.title,
+            actual.window_id,
+            expected.app,
+            expected.name,
+            expected.title,
+            expected.window_id
         ),
     )
 }
